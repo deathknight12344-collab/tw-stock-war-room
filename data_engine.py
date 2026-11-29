@@ -16,7 +16,9 @@ from config_events import (
 )
 from market_feeds import (
     get_us_market_holiday_status, fetch_twse_disposition_codes, fetch_twse_notice_codes,
-    fetch_twse_exdiv_soon, fetch_dynamic_msci_data, fetch_bond_etf_nav_and_premium,
+    fetch_twse_exdiv_soon, fetch_upcoming_investor_conferences,
+    fetch_dynamic_msci_data, fetch_bond_etf_nav_and_premium,
+    fetch_daily_breaking_news_and_mops,
     parse_mis_price, fetch_yahoo_v8_realtime, fetch_mis_realtime_batch,
     fetch_mis_realtime_core16, fetch_market_sector_indices, fetch_market_prices_fast,
     fetch_us_sectors_and_leaders, classify_night_session_window, fetch_auto_derivatives_and_margin_v63
@@ -271,7 +273,7 @@ def compute_dynamic_market_forecast(
     return {"mode_label": mode_label, "probs": {"base": p_base, "bull": p_bull, "bear": p_bear}, "paths": {"base": path_base, "bull": path_bull, "bear": path_bear}, "events_on_axis": ev_marks, "table_rows": table_rows}
 
 # ==========================================
-# 2. Layer 1 秒開主流程（新增 00933B / 00687B 報價、債券淨值折溢價與 OTC 背離差）
+# 2. Layer 1 秒開主流程（v65.4：接軌 B1 類股成交值比重）
 # ==========================================
 @st.cache_data(ttl=600, show_spinner=False)
 def download_fleet_history():
@@ -309,6 +311,8 @@ def fetch_and_analyze_fleet_fast():
     twii_20d_low = twii_now * 0.90
     twii_30d_dd_pct, twii_consec_above_ma10, twii_20d_ret = 0.0, 0, 0.0
     twii_date_iso = twii_fmtqik.get("date_iso") or today_str
+    val_date_iso = twii_fmtqik.get("val_date_iso") or twii_fmtqik.get("date_iso", "")
+    val_is_stale = False
     date_str, quote_src = twii_date_iso, "TWSE FMTQIK / Yahoo"
     fx_now, fx_prev, fx_chg_ntd, fx_ma5, fx_ma20 = 32.85, 32.85, 0.0, 32.84, 32.65
     sp500_below_ma200, sox_dd_pct, sox_ma240 = True, 35.0, 10200.0
@@ -366,13 +370,14 @@ def fetch_and_analyze_fleet_fast():
                     else:
                         twii_date_iso, date_str, quote_src = last_k_date, f"{last_k_date} 收盤", f"📦 完整收盤 ({last_k_date})"
 
+                val_date_iso = twii_fmtqik.get("val_date_iso") or twii_fmtqik.get("date_iso", "")
+                val_is_stale = bool(val_date_iso and twii_date_iso and val_date_iso < twii_date_iso)
                 fmtqik_val_ratio = 0.0
                 val_map = twii_fmtqik.get("val_map", {})
-                if val_map:
-                    vals_list = [v for _, v in sorted(val_map.items()) if v > 0]
-                    if len(vals_list) >= 3:
-                        cur_v_yi = val_map.get(twii_date_iso, vals_list[-1])
-                        fmtqik_val_ratio = round(cur_v_yi / max(1.0, float(np.mean(vals_list[:-1]))), 2)
+                if (not val_is_stale) and val_map and (twii_date_iso in val_map):
+                    prev_vals = [v for d, v in sorted(val_map.items()) if d < twii_date_iso and v > 0]
+                    if len(prev_vals) >= 3:
+                        fmtqik_val_ratio = round(val_map[twii_date_iso] / max(1.0, float(np.mean(prev_vals[-20:]))), 2)
 
                 twii_open, twii_now, twii_high, twii_low = round(float(o_tw[-1]), 1), round(float(c_tw[-1]), 1), round(float(h_tw[-1]), 1), round(float(l_tw[-1]), 1)
                 twii_prev_c = round(float(c_tw[-2]), 1) if len(c_tw) > 1 else twii_now
@@ -482,6 +487,8 @@ def fetch_and_analyze_fleet_fast():
         "otc_close": otc_close, "otc_chg": otc_chg, "otc_div": otc_div,
         "elec_chg": sec_ind.get("elec_chg"), "semi_chg": sec_ind.get("semi_chg"),
         "fin_chg": sec_ind.get("fin_chg"), "non_ef_chg": sec_ind.get("non_ef_chg"),
+        "elec_val_pct": sec_ind.get("elec_val_pct"), "semi_val_pct": sec_ind.get("semi_val_pct"),
+        "fin_val_pct": sec_ind.get("fin_val_pct"), "non_ef_val_pct": sec_ind.get("non_ef_val_pct"),
         "date_iso": sec_ind.get("date_iso", ""), "tag": sec_tag
     }
 
@@ -502,7 +509,8 @@ def fetch_and_analyze_fleet_fast():
         "bias_20": round((twii_now - ma20) / max(1.0, ma20) * 100.0, 2),
         "k9": k9, "d9": d9, "j9": j9, "j9_prev": j9_prev,
         "k60_k": k60_k, "k60_d": k60_d, "k60_j": k60_j, "k60_j_prev": k60_j_prev, "k60_ma5": k60_ma5, "k60_ma20": k60_ma20,
-        "atr_14_pts": atr_14_pts, "atr_14_pct": atr_14_pct, "val_yi": twii_fmtqik.get("val_yi", 0.0),
+        "atr_14_pts": atr_14_pts, "atr_14_pct": atr_14_pct,
+        "val_yi": twii_fmtqik.get("val_yi", 0.0), "val_date_iso": val_date_iso, "val_is_stale": val_is_stale,
         "hist_dates": hist_dates, "hist_closes": hist_closes,
         "twii_30d_high": twii_30d_high, "twii_60d_high": twii_60d_high, "twii_30d_dd_pct": twii_30d_dd_pct,
         "twii_consec_above_ma10": twii_consec_above_ma10,
@@ -513,7 +521,7 @@ def fetch_and_analyze_fleet_fast():
     }
 
 # ==========================================
-# 3. 真實當沖率、個股資券借、三率 (毛/營/淨) 與按需個股掃描
+# 3. 真實當沖率、個股資券借、投信5日/連買賣(A3)、三率與按需個股掃描
 # ==========================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_active_cb_codes():
@@ -598,11 +606,50 @@ def fetch_twse_sbl_map() -> tuple[dict, str]:
     return sbl_map, sbl_date
 
 @st.cache_data(ttl=1800, show_spinner=False)
+def fetch_sitc_5d_and_consec_batch(codes_tuple: tuple) -> dict:
+    """v65.4 新增 (A3)：按需精算決選股之投信近 5 日累計張數與連買／連賣天數"""
+    start_d = (get_tw_now() - datetime.timedelta(days=40)).strftime("%Y-%m-%d")
+    out = {}
+
+    def _one(code):
+        try:
+            r = requests.get(f"https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockInstitutionalInvestorsBuySell&data_id={code}&start_date={start_d}", timeout=4.0, verify=False)
+            if r.status_code == 200 and r.json().get("data"):
+                df = pd.DataFrame(r.json()["data"])
+                df_s = df[df["name"].astype(str).str.contains("Investment_Trust", case=False, na=False)].sort_values("date")
+                if not df_s.empty:
+                    nets = ((df_s["buy"].astype(float) - df_s["sell"].astype(float)) / 1000.0).values
+                    sum_5d = int(round(float(np.sum(nets[-5:]))))
+                    consec = 0
+                    last_v = float(nets[-1])
+                    if abs(last_v) >= 0.5:
+                        sign = 1 if last_v > 0 else -1
+                        for v in reversed(nets):
+                            if (sign > 0 and v > 0) or (sign < 0 and v < 0):
+                                consec += sign
+                            else:
+                                break
+                    warn = " 🚨投信連賣警戒" if consec <= -5 else (" 🔥投信連買" if consec >= 3 else "")
+                    c_lbl = f"連買{consec}日" if consec > 0 else (f"連賣{abs(consec)}日" if consec < 0 else "持平")
+                    return code, {"sum_5d": sum_5d, "consec": consec, "str": f"投信5日{sum_5d:+,}張({c_lbl}){warn}"}
+        except Exception:
+            pass
+        return code, None
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        for fut in as_completed([ex.submit(_one, c) for c in list(codes_tuple)[:6]]):
+            ck, val = fut.result()
+            if val is not None:
+                out[ck] = val
+    return out
+
+@st.cache_data(ttl=1800, show_spinner=False)
 def fetch_stock_margin_short_sbl_batch(codes_tuple: tuple) -> dict:
     sbl_map, sbl_date = fetch_twse_sbl_map()
+    sitc_map = fetch_sitc_5d_and_consec_batch(codes_tuple)
     start_d, out = (get_tw_now() - datetime.timedelta(days=14)).strftime("%Y-%m-%d"), {}
     def _one(code):
-        info = {"margin_str": "N/A (請聯網補查)", "exact_dt_str": ""}
+        info = {"margin_str": "N/A (請聯網補查)", "exact_dt_str": "", "sitc_5d_str": (sitc_map.get(code) or {}).get("str", "")}
         m_part, m_date = "", ""
         try:
             r_m = requests.get(f"https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockMarginPurchaseShortSale&data_id={code}&start_date={start_d}", timeout=4.0, verify=False)
@@ -641,7 +688,6 @@ def fetch_stock_margin_short_sbl_batch(codes_tuple: tuple) -> dict:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_official_3rates_and_cum_eps():
-    """v65.2 強化：同步抓取最新單季 毛利率 (gm)、營益率 (om)、淨利率 (nm) 與累計 EPS"""
     headers, fin_dict = {"User-Agent": "Mozilla/5.0"}, {}
     def clean_num(val):
         try:
@@ -825,7 +871,6 @@ def compute_eps_valuation(code, curr_p, sector_str, single_yoy, cum_yoy, pe_offi
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_single_stock_anti_trap(code: str, mkt: str = "TW") -> dict:
-    """v65.2 強化：季報防墊料（存貨 QoQ >= 20% 標警戒）＋ 多季「三率三升（季增/年增）」自動驗算"""
     base_res = dict(ODM_Q3_OFFICIAL_BASE[code]) if code in ODM_Q3_OFFICIAL_BASE else {"ok": False, "inv_qoq": None, "ar_qoq": None, "ocf_positive": None, "note": "N/A (交由淘金客聯網查核)"}
     if code in ODM_Q3_OFFICIAL_BASE: base_res["ok"] = True
     base_res["rates_trend"] = ""
@@ -851,7 +896,6 @@ def fetch_single_stock_anti_trap(code: str, mkt: str = "TW") -> dict:
                 o_s = ("營業現金流為正(✅)" if ocf_p else "營業現金流為負(⚠️)") if ocf_p is not None else "OCF N/A"
                 base_res.update({"ok": True, "inv_qoq": inv_q, "ar_qoq": ar_q, "ocf_positive": ocf_p, "note": f"{i_s} / {a_s} / {o_s}"})
 
-        # 多季三率三升（季增 / 年增）自動比對
         inc = tkr.quarterly_income_stmt
         if inc is not None and not inc.empty and inc.shape[1] >= 2:
             def _find_r(keys):
@@ -920,7 +964,7 @@ def fetch_ondemand_stocks_detail(codes_tuple: tuple, twii_20d_ret: float, macro_
     if not codes: return {}
     price_dict, tdcc_dict, rev_dict = fetch_full_market_enrichment()
     fin_3rates_all = fetch_official_3rates_and_cum_eps()
-    disp_map, notice_set, exdiv_map, cb_set = fetch_twse_disposition_codes(), fetch_twse_notice_codes(), fetch_twse_exdiv_soon(5), fetch_active_cb_codes()
+    disp_map, notice_set, exdiv_map, conf_map, cb_set = fetch_twse_disposition_codes(), fetch_twse_notice_codes(), fetch_twse_exdiv_soon(5), fetch_upcoming_investor_conferences(7), fetch_active_cb_codes()
     vol_mult, _ = get_volume_multiplier()
     now_tw = get_tw_now()
     today_str, today_ymd = now_tw.strftime("%Y-%m-%d"), now_tw.strftime("%Y%m%d")
@@ -951,6 +995,8 @@ def fetch_ondemand_stocks_detail(codes_tuple: tuple, twii_20d_ret: float, macro_
             curr_p, prev_p = round(float(c[-1]), 2), float(c[-2])
             chg_1d = round((curr_p - prev_p) / max(0.01, prev_p) * 100, 2)
             chg_3d = round((curr_p - float(c[-4])) / max(0.01, float(c[-4])) * 100, 2) if len(c) >= 4 else chg_1d
+            chg_20d = round(((curr_p - float(c[-21])) / max(0.01, float(c[-21]))) * 100.0, 1) if len(c) >= 21 else 0.0
+            is_rev = bool(chg_20d <= -20.0)
             est_vol = int(round(v[-1] * (vol_mult if is_open else 1.0)))
             yest_vol, ma5_vol = max(1.0, float(v[-2])), max(1.0, float(np.mean(v[-6:-1])))
             yod_ratio, vol_ratio = round(est_vol / yest_vol, 2), round(est_vol / ma5_vol, 2)
@@ -983,7 +1029,7 @@ def fetch_ondemand_stocks_detail(codes_tuple: tuple, twii_20d_ret: float, macro_
             sector = p_meta.get("sector") or CORE_WATCHLIST.get(code, (code, "電子/一般", mkt_code))[1]
             mkt_lbl, rates_str, _ = build_3rates_and_mkt_tags(code, mkt_code, sector, fin_3rates_all.get(code, {}))
             obv_t, _ = compute_obv_trend(c[-60:], v[-60:])
-            rs20_s = f"{round(((curr_p - float(c[-21])) / float(c[-21])) * 100.0 - twii_20d_ret, 1):+.1f}%" if (len(c) >= 21 and c[-21] > 0) else "N/A"
+            rs20_s = f"{round(chg_20d - twii_20d_ret, 1):+.1f}%" if len(c) >= 21 else "N/A"
             t400, t1000, d400, d1000 = tdcc_dict.get(code), p_meta.get("tdcc_1000"), p_meta.get("tdcc_400_delta"), p_meta.get("tdcc_1000_delta")
             tdcc_s = f"400張:{t400:.1f}%{f'({d400:+.2f}%)' if d400 is not None else ''}/千張:{f'{t1000:.1f}%' + (f'({d1000:+.2f}%)' if d1000 is not None else '') if t1000 is not None else 'N/A'}" if t400 is not None else "N/A"
             raw_ceil = max(bb_up, round(float(np.max(h[-21:-1])), 2))
@@ -995,20 +1041,21 @@ def fetch_ondemand_stocks_detail(codes_tuple: tuple, twii_20d_ret: float, macro_
             inst_sum_str = f"外{fl:+,}/投{sl:+,}/自{dl:+,}=合計{fl+sl+dl:+,}張" + (f" [{i_dt[5:]}]" if i_dt else "")
             g_tag, _, g_short = evaluate_granary_and_anti_trap(code, yoy_v, macro_withdrawal_alert)
             est_e, pe_d, ep_in, ep_tg, v_diag = compute_eps_valuation(code, curr_p, sector, yoy_v, cum_v, pe_o, iron_p)
+            risk_parts = [disp_map.get(code, ""), "👀注意股" if code in notice_set else "", f"📅{exdiv_map[code]}" if code in exdiv_map else "", conf_map.get(code, ""), f"⚠️反轉股控倉(上限10%・20D{chg_20d:+.1f}%)" if is_rev else ""]
+            risk_str = " ".join([x for x in risk_parts if x]).strip() or "✅正常無處置/近期法說除息"
             out[code] = {
                 "代碼": code, "股名": name, "市場別": mkt_lbl, "_raw_name": name, "_mkt": mkt_code, "族群": sector,
                 "三率(毛/營/淨)": rates_str, "穀倉賽道與防墊料": g_tag, "現價": curr_p, "今日%": chg_1d, "3日%": chg_3d,
                 "短線屬性": f"按需快檢｜{g_short}", "_pattern_tag": f"按需快檢｜{g_short}",
                 "DMI方向雙檢": dmi_str, "日J值": sj, "20MA扣抵": deduct_20ma_str, "BIAS10": b10_s, "BIAS20": b20_s,
                 "5MA量比": vol_ratio, "上影線%": up_sh_p, "收盤位階": cp_s, "當沖率": p_meta.get("day_trade_str", "N/A"),
-                "OBV趨勢": obv_t, "RS20D%": rs20_s, "大戶400/千張": tdcc_s, "ATR%波動尺": atr_s,
+                "OBV趨勢": obv_t, "RS20D%": rs20_s, "PR強弱/毛利": "按需免排", "大戶400/千張": tdcc_s, "ATR%波動尺": atr_s,
                 "法人動向": format_inst_chip_tag(fl, sl), "_inst_sum": inst_sum_str, "_inst_date": i_dt,
                 "預估EPS(元)": est_e, "本益比(PE)": pe_d, "💎EPS合理切入價": ep_in, "🎯EPS目標價": ep_tg, "估值診斷": v_diag,
                 "昨日量比": yod_ratio, "預估量(張)": est_vol, "天花板(反壓)": ceil_p, "月線承接": ma20, "鋼鐵防線": iron_p, "極限停損": stop_p,
                 "單月營收YoY": f"{yoy_v:+.1f}%" if yoy_v is not None else "待公告", "累計年營收YoY": f"{cum_v:+.1f}%" if cum_v is not None else "待公告",
                 "_cb": ("🔥含CB可轉債" if code in cb_set else "➖"), "_ma5": ma5, "_ma10": ma10, "_ma20": ma20, "_ma60": ma60, "_ma120": ma120, "_ma240": ma240,
-                "_w_ma10": w_ma10, "_m_ma5": m_ma5,
-                "_risk_alert": (disp_map.get(code, "") + (" 👀注意股" if code in notice_set else "") + (f" 📅{exdiv_map[code]}" if code in exdiv_map else "")).strip() or "✅正常無處置/近期除息"
+                "_w_ma10": w_ma10, "_m_ma5": m_ma5, "_chg_20d": chg_20d, "_is_reversal": is_rev, "_risk_alert": risk_str
             }
         except Exception: continue
     return out
@@ -1022,7 +1069,7 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
     price_dict, tdcc_dict, rev_dict = fetch_full_market_enrichment()
     fin_3rates_all = fetch_official_3rates_and_cum_eps()
     msci_data = fetch_dynamic_msci_data(len(price_dict))
-    notice_set, exdiv_map, cb_set = fetch_twse_notice_codes(), fetch_twse_exdiv_soon(5), fetch_active_cb_codes()
+    notice_set, exdiv_map, conf_map, cb_set = fetch_twse_notice_codes(), fetch_twse_exdiv_soon(5), fetch_upcoming_investor_conferences(7), fetch_active_cb_codes()
     vol_mult, vol_note = get_volume_multiplier()
     now_tw = get_tw_now()
     today_str, today_ymd = now_tw.strftime("%Y-%m-%d"), now_tw.strftime("%Y%m%d")
@@ -1047,7 +1094,9 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
     raw_df = download_historical_klines(tuple(yf_map.keys()))
     disp_map = msci_data.get("disposition_map", {})
 
-    l_launch, l_pull, l_orbit, l_bc, l_turn, l_gran, l_msci, sec_recs, all_det = [], [], [], [], [], [], [], [], {}
+    l_launch, l_pull, l_orbit, l_bc, l_turn, l_over, l_gran, l_msci, sec_recs, all_det = [], [], [], [], [], [], [], [], [], {}
+    rs_num_map, gm_num_map = {}, {}
+
     for yf_tkr, code in yf_map.items():
         try:
             if raw_df.empty or yf_tkr not in raw_df: continue
@@ -1068,14 +1117,26 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
             chg_1d = round((curr_p - prev_p) / max(0.01, prev_p) * 100, 2)
             if abs(chg_1d) < 0.01 and code in price_dict and abs(price_dict[code].get("chg_pct", 0.0)) > 0.01 and not is_open: chg_1d = price_dict[code]["chg_pct"]
             chg_3d = round((curr_p - float(c[-4])) / max(0.01, float(c[-4])) * 100, 2) if len(c) >= 4 else chg_1d
+            chg_5d = round((curr_p - float(c[-6])) / max(0.01, float(c[-6])) * 100, 2) if len(c) >= 6 else chg_3d
+            chg_20d = round((curr_p - float(c[-21])) / max(0.01, float(c[-21])) * 100, 1) if len(c) >= 21 else 0.0
+            pre5_20d = round((float(c[-6]) - float(c[-26])) / max(0.01, float(c[-26])) * 100, 1) if len(c) >= 26 else chg_20d
+            is_rev = bool(chg_20d <= -20.0)
+
             est_vol = int(round(v[-1] * (vol_mult if is_open else 1.0)))
             yest_vol, ma5_vol = max(1.0, float(v[-2])), max(1.0, float(np.mean(v[-6:-1])))
             yod_ratio, vol_ratio = round(est_vol / yest_vol, 2), round(est_vol / ma5_vol, 2)
             if (code not in CORE_WATCHLIST) and (code not in msci_code_role) and is_zombie_stock_tiered(code, curr_p, est_vol, ma5_vol): continue
 
             p_meta = price_dict.get(code, {})
-            mkt_lbl, rates_str, _ = build_3rates_and_mkt_tags(code, mkt_code, sector, fin_3rates_all.get(code, {}))
-            sec_recs.append({"code": code, "name": name, "sector": sector, "official_sec": p_meta.get("sector") or sector, "close": curr_p, "chg_1d": chg_1d, "est_vol": est_vol, "yest_vol": yest_vol, "yod_ratio": yod_ratio})
+            fin_cur = fin_3rates_all.get(code, {})
+            gm_num = fin_cur.get("gm", np.nan)
+            mkt_lbl, rates_str, _ = build_3rates_and_mkt_tags(code, mkt_code, sector, fin_cur)
+            sec_recs.append({
+                "code": code, "name": name, "sector": sector, "official_sec": p_meta.get("sector") or sector,
+                "close": curr_p, "chg_1d": chg_1d, "chg_5d": chg_5d, "chg_20d": chg_20d, "pre5_20d": pre5_20d,
+                "est_vol": est_vol, "yest_vol": yest_vol, "yod_ratio": yod_ratio
+            })
+
             ma5, ma10, ma20 = round(float(np.mean(c[-5:])), 2), round(float(np.mean(c[-10:])), 2), round(float(np.mean(c[-20:])), 2)
             ma60 = round(float(np.mean(c[-60:])), 2) if len(c) >= 60 else ma20
             ma120 = round(float(np.mean(c[-120:])), 2) if len(c) >= 120 else ma60
@@ -1103,10 +1164,15 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
             cp_p = (100.0 if chg_1d >= 0 else 0.0) if drng < 1e-6 else round(((float(c[-1]) - float(l[-1])) / drng) * 100.0, 1)
             cp_s = f"{cp_p:.0f}% (收破中軸)" if cp_p < 50.0 else f"{cp_p:.0f}%"
             dt_s, (obv_t, _) = p_meta.get("day_trade_str", "N/A (交由淘金客聯網查核)"), compute_obv_trend(c[-60:], v[-60:])
-            if len(c) >= 21 and c[-21] > 0:
-                s20r = ((curr_p - float(c[-21])) / float(c[-21])) * 100.0; rs20 = round(s20r - twii_20d_ret, 1)
-                rs20_s = f"{rs20:+.1f}% (逆勢抗跌)" if (twii_20d_ret < 0 and rs20 > 0 and (curr_p >= float(np.max(c[-20:])) * 0.985 or s20r > 0)) else f"{rs20:+.1f}%"
-            else: rs20_s = "N/A"
+
+            rs20_val = round(chg_20d - twii_20d_ret, 1) if len(c) >= 21 else np.nan
+            if pd.notna(rs20_val):
+                rs_num_map[code] = rs20_val
+                rs20_s = f"{rs20_val:+.1f}% (逆勢抗跌)" if (twii_20d_ret < 0 and rs20_val > 0 and (curr_p >= float(np.max(c[-20:])) * 0.985 or chg_20d > 0)) else f"{rs20_val:+.1f}%"
+            else:
+                rs20_s = "N/A"
+            if pd.notna(gm_num): gm_num_map[code] = float(gm_num)
+
             t400, t1000, d400, d1000 = tdcc_dict.get(code), p_meta.get("tdcc_1000"), p_meta.get("tdcc_400_delta"), p_meta.get("tdcc_1000_delta")
             tdcc_s = f"400張:{t400:.1f}%{f'({d400:+.2f}%)' if d400 is not None else ''}/千張:{f'{t1000:.1f}%' + (f'({d1000:+.2f}%)' if d1000 is not None else '') if t1000 is not None else 'N/A'}" if t400 is not None else "N/A"
             raw_ceil = max(bb_up, round(float(np.max(h[-21:-1])), 2))
@@ -1122,21 +1188,24 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
             has_fund = (yoy_v is not None and yoy_v > 0) and (cum_v is None or cum_v > 0)
             st_tag = f"🐀疑似墊料壓貨({g_bon}分)" if "疑似墊料" in g_tag else (f"🛡️政策內需防彈衣(+{g_bon}分)" if is_def else (f"🔥有基之彈｜{g_short}" if has_fund else (f"🏦核心權值｜{g_short}" if is_bc else "🎭純技術炒作")))
             est_e, pe_d, ep_in, ep_tg, v_diag = compute_eps_valuation(code, curr_p, sector, yoy_v, cum_v, pe_o, iron_p)
-            risk_badges = (" 🚨[處置]" if code in disp_map else (" 👀[注意]" if code in notice_set else "")) + (f" 📅[{exdiv_map[code]}]" if code in exdiv_map else "") + (" 🔥[CB]" if code in cb_set else "") + (" ⚠️量縮" if is_zombie_stock_tiered(code, curr_p, est_vol, ma5_vol) else "")
+            conf_tag = conf_map.get(code, "")
+            risk_badges = (" 🚨[處置]" if code in disp_map else (" 👀[注意]" if code in notice_set else "")) + (f" {conf_tag}" if conf_tag else "") + (f" 📅[{exdiv_map[code]}]" if code in exdiv_map else "") + (" 🔥[CB]" if code in cb_set else "") + (" ⚠️量縮" if is_zombie_stock_tiered(code, curr_p, est_vol, ma5_vol) else "")
+            risk_parts = [disp_map.get(code, ""), "👀注意股" if code in notice_set else "", f"📅{exdiv_map[code]}" if code in exdiv_map else "", conf_tag, f"⚠️反轉股控倉(上限10%・20D{chg_20d:+.1f}%)" if is_rev else ""]
+            risk_str = " ".join([x for x in risk_parts if x]).strip() or "✅正常無處置/近期法說除息"
 
             row_base = {
                 "代碼": code, "股名": f"{name}{risk_badges}", "市場別": mkt_lbl, "族群": sector, "三率(毛/營/淨)": rates_str,
                 "穀倉賽道與防墊料": g_tag, "現價": curr_p, "今日%": chg_1d, "3日%": chg_3d, "短線屬性": st_tag,
                 "DMI方向雙檢": dmi_str, "日J值": sj, "20MA扣抵": deduct_20ma_str, "BIAS10": b10_s, "BIAS20": b20_s, "5MA量比": vol_ratio, "上影線%": up_sh_p, "收盤位階": cp_s, "當沖率": dt_s,
-                "OBV趨勢": obv_t, "RS20D%": rs20_s, "大戶400/千張": tdcc_s, "ATR%波動尺": atr_s, "法人動向": format_inst_chip_tag(fl, sl), "外資買賣(張)": fl, "投信買賣(張)": sl,
+                "OBV趨勢": obv_t, "RS20D%": rs20_s, "PR強弱/毛利": "待算", "大戶400/千張": tdcc_s, "ATR%波動尺": atr_s, "法人動向": format_inst_chip_tag(fl, sl), "外資買賣(張)": fl, "投信買賣(張)": sl,
                 "預估EPS(元)": est_e, "本益比(PE)": pe_d, "💎EPS合理切入價": ep_in, "🎯EPS目標價": ep_tg, "估值診斷": v_diag,
                 "昨日量比": yod_ratio, "預估量(張)": est_vol, "天花板(反壓)": ceil_p, "月線承接": ma20, "鋼鐵防線": iron_p, "極限停損": stop_p, "單月營收YoY": yoy_s, "累計年營收YoY": cum_s
             }
             all_det[code] = {
                 **row_base, "_raw_name": name, "_mkt": mkt_code, "_cb": ("🔥含CB可轉債" if code in cb_set else "➖"),
                 "_ma5": ma5, "_ma10": ma10, "_ma20": ma20, "_ma60": ma60, "_ma120": ma120, "_ma240": ma240, "_w_ma10": w_ma10, "_m_ma5": m_ma5,
-                "_inst_date": i_dt, "_pattern_tag": st_tag, "_inst_sum": inst_sum_str,
-                "_risk_alert": (disp_map.get(code, "") + (" 👀注意股" if code in notice_set else "") + (f" 📅{exdiv_map[code]}" if code in exdiv_map else "")).strip() or "✅正常無處置/近期除息"
+                "_chg_5d": chg_5d, "_chg_20d": chg_20d, "_is_reversal": is_rev,
+                "_inst_date": i_dt, "_pattern_tag": st_tag, "_inst_sum": inst_sum_str, "_risk_alert": risk_str
             }
 
             if code in msci_code_role:
@@ -1144,6 +1213,10 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
                 l_msci.append({"MSCI異動別": mr, "影響細分族群": mt, "處置與生效狀態": disp_map.get(code, "✅ 正常交易 (11/30 尾盤生效)"), **row_base})
             if code in (GRANARY_1_CSP_COMMON | GRANARY_2_POWER_THERMAL | GRANARY_3_EDGE_MEMORY | POLICY_DEFENSE_ARMOR | OLD_GRANARY_ODM_WATCH):
                 l_gran.append({"穀倉戰略總分": max(30, min(115, 85 + g_bon + (4 if curr_p >= ma20 else -3) + (3 if (pd.notna(pdi) and pdi > mdi) else 0))), **row_base})
+
+            # A2：超跌 20D + 高成長未補漲反彈池
+            if (chg_20d <= -20.0) and (chg_5d < 12.0) and (yoy_v is not None and yoy_v >= 20.0) and (pd.notna(gm_num) and gm_num >= 20.0) and ("疑似墊料" not in g_tag):
+                l_over.append({"20日跌幅%": chg_20d, "近5日%": chg_5d, "補漲潛力": f"🔥超跌{chg_20d:.1f}%＋YoY+{yoy_v:.0f}%＋毛利{gm_num:.0f}%", **row_base})
 
             heavy_dn = (chg_1d <= -2.0 and vol_ratio >= 1.25) or (chg_1d <= -4.2)
             above20 = (curr_p >= ma20) and (curr_p >= ma5) and (curr_p >= ma10) and (curr_p >= ma60 or ma20 >= ma60 * 0.94)
@@ -1169,14 +1242,44 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
                     l_turn.append({"波段總分": max(40, min(115, 82 + g_bon - (10 if is_bear_acc else 0))), "類型與轉機標註": dtg, **row_base})
         except Exception: continue
 
+    # B2：計算全掃描池 RS20D 與毛利率百分位排名 (PR 0~99)
+    rs_pr = pd.Series(rs_num_map).rank(pct=True).mul(99).round(0).astype(int).to_dict() if rs_num_map else {}
+    gm_pr = pd.Series(gm_num_map).rank(pct=True).mul(99).round(0).astype(int).to_dict() if gm_num_map else {}
+    for c_k, rec in all_det.items():
+        pr_str = f"RS:PR{rs_pr[c_k]}" if c_k in rs_pr else "RS:N/A"
+        pr_str += f"/毛:PR{gm_pr[c_k]}" if c_k in gm_pr else "/毛:N/A"
+        rec["PR強弱/毛利"] = pr_str
+
+    def _inject_pr(rows_list):
+        for r in rows_list:
+            ck = r.get("代碼")
+            if ck in all_det:
+                r["PR強弱/毛利"] = all_det[ck]["PR強弱/毛利"]
+        return rows_list
+
+    # A1：近 5 日漲幅 Top 20「反彈 DNA」統計
+    top20_dna = {"valid": False, "med_pre20d": 0.0, "elec_pct": 0.0, "tag": "待 Layer 2 掃描", "top5_str": ""}
+    if len(sec_recs) >= 20:
+        t20 = sorted(sec_recs, key=lambda x: x.get("chg_5d", 0.0), reverse=True)[:20]
+        med_pre = round(float(np.median([x.get("pre5_20d", 0.0) for x in t20])), 1)
+        elec_cnt = sum(1 for x in t20 if any(k in str(x.get("official_sec", "")) + str(x.get("sector", "")) for k in ["電子", "半導體", "電腦", "光電", "通信", "零組件", "AI", "散熱", "PCB", "封測"]))
+        elec_p = round((elec_cnt / 20.0) * 100.0, 0)
+        if med_pre <= -20.0: dna_tag = f"🔥超跌反彈盤（前20強起漲前20D中位數 {med_pre:+.1f}%・電子佔{elec_p:.0f}%）"
+        elif med_pre >= 5.0: dna_tag = f"🚀順勢創高盤（前20強起漲前20D中位數 {med_pre:+.1f}%・電子佔{elec_p:.0f}%）"
+        else: dna_tag = f"⚖️震盪輪動盤（前20強起漲前20D中位數 {med_pre:+.1f}%・電子佔{elec_p:.0f}%）"
+        top5_s = "、".join([f"{x['name']}({x['code']})5日{x['chg_5d']:+.1f}%" for x in t20[:5]])
+        top20_dna = {"valid": True, "med_pre20d": med_pre, "elec_pct": elec_p, "tag": dna_tag, "top5_str": top5_s}
+
     return {
-        "df_launch": pd.DataFrame(l_launch).sort_values(by="實戰優先分", ascending=False) if l_launch else pd.DataFrame(),
-        "df_pullback": pd.DataFrame(l_pull).sort_values(by="蓄勢評分", ascending=False) if l_pull else pd.DataFrame(),
-        "df_orbit": pd.DataFrame(l_orbit).sort_values(by="3日%", ascending=False) if l_orbit else pd.DataFrame(),
-        "df_long_bc": pd.DataFrame(l_bc).sort_values(by="波段總分", ascending=False) if l_bc else pd.DataFrame(),
-        "df_long_turn": pd.DataFrame(l_turn).sort_values(by=["波段總分", "今日%"], ascending=[False, False]) if l_turn else pd.DataFrame(),
-        "df_granary": pd.DataFrame(l_gran).sort_values(by=["穀倉戰略總分", "今日%"], ascending=[False, False]) if l_gran else pd.DataFrame(),
-        "df_msci": pd.DataFrame(l_msci) if l_msci else pd.DataFrame(),
+        "df_launch": pd.DataFrame(_inject_pr(l_launch)).sort_values(by="實戰優先分", ascending=False) if l_launch else pd.DataFrame(),
+        "df_pullback": pd.DataFrame(_inject_pr(l_pull)).sort_values(by="蓄勢評分", ascending=False) if l_pull else pd.DataFrame(),
+        "df_orbit": pd.DataFrame(_inject_pr(l_orbit)).sort_values(by="3日%", ascending=False) if l_orbit else pd.DataFrame(),
+        "df_long_bc": pd.DataFrame(_inject_pr(l_bc)).sort_values(by="波段總分", ascending=False) if l_bc else pd.DataFrame(),
+        "df_long_turn": pd.DataFrame(_inject_pr(l_turn)).sort_values(by=["波段總分", "今日%"], ascending=[False, False]) if l_turn else pd.DataFrame(),
+        "df_oversold": pd.DataFrame(_inject_pr(l_over)).sort_values(by="20日跌幅%", ascending=True) if l_over else pd.DataFrame(),
+        "df_granary": pd.DataFrame(_inject_pr(l_gran)).sort_values(by=["穀倉戰略總分", "今日%"], ascending=[False, False]) if l_gran else pd.DataFrame(),
+        "df_msci": pd.DataFrame(_inject_pr(l_msci)) if l_msci else pd.DataFrame(),
+        "top20_dna": top20_dna,
         "sec_recs": sec_recs, "all_details": all_det, "msci_data": msci_data, "price_dict": price_dict, "vol_note": vol_note, "ts": now_tw.strftime("%H:%M:%S")
     }
 
@@ -1229,6 +1332,7 @@ def fetch_all_monthly_revenue_df_on_demand():
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def verify_24m_first_breakout_batch(codes_tuple, threshold_yoy=20.0):
+    """v65.4 強化 (A4)：同步標記『🏆12M營收新高』"""
     start_d, verified = (get_tw_now() - datetime.timedelta(days=1120)).strftime("%Y-%m-%d"), {}
     def _chk(code):
         try:
@@ -1237,16 +1341,19 @@ def verify_24m_first_breakout_batch(codes_tuple, threshold_yoy=20.0):
                 df_h = pd.DataFrame(r.json()["data"])
                 df_h["ym"] = df_h["revenue_year"].astype(int) * 100 + df_h["revenue_month"].astype(int)
                 df_h = df_h.sort_values("ym").reset_index(drop=True)
-                rmap = dict(zip(df_h["ym"], df_h["revenue"].astype(float)))
+                revs = df_h["revenue"].astype(float).values
+                is_12m_hi = bool(len(revs) >= 12 and revs[-1] >= float(np.max(revs[-12:])) * 0.999)
+                hi_tag = " 🏆12M營收新高" if is_12m_hi else ""
+                rmap = dict(zip(df_h["ym"], revs))
                 ys = [(f"{int(row['revenue_year'])-1911}{int(row['revenue_month']):02d}", round(((float(row["revenue"]) - rmap[(int(row['revenue_year'])-1)*100+int(row['revenue_month'])]) / rmap[(int(row['revenue_year'])-1)*100+int(row['revenue_month'])]) * 100.0, 1)) for _, row in df_h.iterrows() if ((int(row['revenue_year'])-1)*100+int(row['revenue_month'])) in rmap and rmap[(int(row['revenue_year'])-1)*100+int(row['revenue_month'])] > 0]
                 if len(ys) >= 6:
                     lym, lyv = ys[-1]; prior = ys[:-1][-23:]; ms, lhit = 0, "無"
                     for p_ym, v in reversed(prior):
                         if v < threshold_yoy: ms += 1
                         else: lhit = p_ym; break
-                    if ms >= len(prior) and len(prior) >= 12: return code, (True, 24, f"👑【2年首見破繭！】{lym}首破+{lyv:.1f}%")
-                    if ms >= 6: return code, (True, ms, f"🌟【久違{ms}個月首破20%！】(前次{lhit}，本月+{lyv:.1f}%)")
-                    return code, (False, ms, f"❌ 非首次 (僅隔{ms}個月)")
+                    if ms >= len(prior) and len(prior) >= 12: return code, (True, 24, f"👑【2年首見破繭！】{lym}首破+{lyv:.1f}%{hi_tag}")
+                    if ms >= 6: return code, (True, ms, f"🌟【久違{ms}個月首破20%！】(前次{lhit}，本月+{lyv:.1f}%){hi_tag}")
+                    return code, (False, ms, f"❌ 非首次 (僅隔{ms}個月){hi_tag}")
         except Exception: pass
         return code, None
     with ThreadPoolExecutor(max_workers=12) as ex:
