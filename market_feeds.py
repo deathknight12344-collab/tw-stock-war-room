@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config_events import (
     get_tw_now, parse_roc_or_iso_date,
-    MSCI_CACHE_FILE, MSCI_DEFAULT_2026_11, CORE_PORTFOLIO_16, US_SECTOR_DEFINITIONS
+    MSCI_CACHE_FILE, MSCI_DEFAULT_2026_11, CORE_PORTFOLIO_16, US_SECTOR_DEFINITIONS,
+    GRANARY_1_CSP_COMMON, GRANARY_2_POWER_THERMAL, GRANARY_3_EDGE_MEMORY, POLICY_DEFENSE_ARMOR
 )
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -51,7 +52,7 @@ def get_us_market_holiday_status() -> dict:
     return {"is_holiday": False, "is_early_close": False, "holiday_name": "", "us_date": et_iso, "banner_note": ""}
 
 # ==========================================
-# 1. 雙市處置股、上市注意股、近5日除權息、MSCI 與債券 ETF 預估淨值（哨兵 D）
+# 1. 雙市處置股、上市注意股、近5日除權息、未來7日法說會、MSCI 與債券 ETF 預估淨值
 # ==========================================
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_twse_disposition_codes():
@@ -113,6 +114,66 @@ def fetch_twse_exdiv_soon(days_ahead: int = 5) -> dict:
         pass
     return ex_map
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_upcoming_investor_conferences(days_ahead: int = 7) -> dict:
+    """v65.4 新增 (B5)：從上市櫃重訊 OpenAPI 自動偵測未來 7 天內法說會標的"""
+    conf_map = {}
+    headers = {"User-Agent": "Mozilla/5.0"}
+    today_d = get_tw_now().date()
+    cur_yr = today_d.year
+
+    for url in ["https://openapi.twse.com.tw/v1/opendata/t187ap04_L", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O"]:
+        try:
+            r = requests.get(url, headers=headers, timeout=6, verify=False)
+            if r.status_code == 200 and isinstance(r.json(), list):
+                for row in r.json():
+                    c = str(row.get("公司代號", row.get("證券代號", ""))).strip()
+                    if not (len(c) == 4 and c.isdigit()):
+                        continue
+                    subj = str(row.get("主旨", row.get("主旨 ", ""))).strip()
+                    desc = str(row.get("說明", "")).strip()
+                    full_txt = f"{subj} {desc}"
+                    if ("法說" not in full_txt) and ("法人說明會" not in full_txt):
+                        continue
+
+                    found_dt = None
+                    # 嘗試擷取 YYYY/MM/DD、民國 115/MM/DD 或 MM/DD
+                    m_full = re.search(r"(202\d|11\d)[/\-年](\d{1,2})[/\-月](\d{1,2})", full_txt)
+                    if m_full:
+                        yr_v, mo_v, dy_v = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+                        if yr_v < 200:
+                            yr_v += 1911
+                        try:
+                            found_dt = datetime.date(yr_v, mo_v, dy_v)
+                        except Exception:
+                            pass
+                    if found_dt is None:
+                        m_md = re.search(r"(\d{1,2})[/月](\d{1,2})日?", subj)
+                        if m_md:
+                            try:
+                                mo_v, dy_v = int(m_md.group(1)), int(m_md.group(2))
+                                cand_y = cur_yr + 1 if (today_d.month == 12 and mo_v == 1) else cur_yr
+                                found_dt = datetime.date(cand_y, mo_v, dy_v)
+                            except Exception:
+                                pass
+
+                    if found_dt is not None:
+                        diff = (found_dt - today_d).days
+                        if 0 <= diff <= days_ahead:
+                            conf_map[c] = f"🎤法說({found_dt.strftime('%m/%d')})"
+                    else:
+                        d_ann = parse_roc_or_iso_date(row.get("發言日期", ""))
+                        if d_ann:
+                            try:
+                                ann_d = datetime.datetime.strptime(d_ann, "%Y-%m-%d").date()
+                                if 0 <= (today_d - ann_d).days <= 2:
+                                    conf_map[c] = "🎤近期法說"
+                            except Exception:
+                                pass
+        except Exception:
+            continue
+    return conf_map
+
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_dynamic_msci_data(sig: int = 1) -> dict:
     data_out = dict(MSCI_DEFAULT_2026_11)
@@ -129,7 +190,6 @@ def fetch_dynamic_msci_data(sig: int = 1) -> dict:
 
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_bond_etf_nav_and_premium(codes_tuple=("00985B", "00933B", "00687B")) -> dict:
-    """v65.2 新增：抓取證交所／櫃買 ETF 即時預估淨值與折溢價（供債市哨兵 D 使用）"""
     target_set = set(codes_tuple)
     out = {c: {"price": None, "nav": None, "prem_pct": None, "ok": False} for c in target_set}
     try:
@@ -158,7 +218,95 @@ def fetch_bond_etf_nav_and_premium(codes_tuple=("00985B", "00933B", "00687B")) -
     return out
 
 # ==========================================
-# 2. 即時報價、類股結構、廣度與美股＋ES/NQ電子盤＋信用利差
+# 1B. 每日自動重磅新聞 ＆ 官方重訊快訊牆引擎
+# ==========================================
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_daily_breaking_news_and_mops(limit: int = 24) -> list[dict]:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    watch_codes = set([c for c, _ in CORE_PORTFOLIO_16]) | GRANARY_1_CSP_COMMON | GRANARY_2_POWER_THERMAL | GRANARY_3_EDGE_MEMORY | POLICY_DEFENSE_ARMOR
+    noise_kw = ["資金貸與", "背書保證", "董事會召開", "獨立董事", "薪資報酬", "審計委員會", "會計師", "發言人", "代理發言人", "公司治理主管", "內部稽核", "股東常會", "股東臨時會", "庫藏股買回期間屆滿", "澄清媒體"]
+    high_kw = ["收購", "併購", "買下", "處分", "廠房", "現增", "現金增資", "可轉債", "CB", "法說", "擴廠", "資本支出", "大單", "訂單", "處置", "違約", "MSCI", "限空令", "AI", "CoWoS", "液冷", "1.6T", "矽光子", "台積電", "輝達", "股利", "配息", "財報", "EPS"]
+    mid_kw = ["設備", "營收", "出貨", "產能", "合作", "得標", "台電", "重電", "散熱", "CCL", "PCB", "載板", "封測", "記憶體", "ETF", "殖利率"]
+
+    items = []
+    seen_titles = set()
+
+    def _grade(title: str, codes_in: list[str], is_official: bool) -> tuple[str, bool, str]:
+        is_watch = any(c in watch_codes for c in codes_in)
+        hit_h = any(k in title for k in high_kw) or bool(re.search(r"\d{2,}\s*億", title))
+        hit_m = any(k in title for k in mid_kw)
+        if hit_h or (is_watch and is_official):
+            lvl = "高"
+        elif hit_m or is_watch:
+            lvl = "中"
+        else:
+            lvl = "低"
+        cat = "最該追蹤" if is_watch else ("官方重訊" if is_official else "盤面快訊")
+        return lvl, is_watch, cat
+
+    for mkt_lbl, url in [("上市重訊", "https://openapi.twse.com.tw/v1/opendata/t187ap04_L"), ("上櫃重訊", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O")]:
+        try:
+            r = requests.get(url, headers=headers, timeout=6, verify=False)
+            if r.status_code == 200 and isinstance(r.json(), list):
+                for row in r.json():
+                    c = str(row.get("公司代號", row.get("證券代號", ""))).strip()
+                    nm = str(row.get("公司名稱", "")).strip()
+                    subj = str(row.get("主旨", row.get("主旨 ", ""))).strip().replace("\r", "").replace("\n", "")
+                    if not subj or any(nk in subj for nk in noise_kw): continue
+                    d_raw = str(row.get("發言日期", "")).strip()
+                    t_raw = str(row.get("發言時間", "")).strip().zfill(6)
+                    d_iso = parse_roc_or_iso_date(d_raw)
+                    tm_s = f"{d_iso[5:].replace('-', '/')} {t_raw[:2]}:{t_raw[2:4]}" if (d_iso and len(t_raw) >= 4) else d_raw
+                    ts_sort = f"{d_iso} {t_raw[:2]}:{t_raw[2:4]}" if d_iso else ""
+                    title_full = f"{nm} ({c}) ｜ {subj}" if (nm and c) else subj
+                    lvl, is_watch, cat = _grade(subj, [c] if c else [], True)
+                    if lvl == "低" and not is_watch: continue
+                    key_dedup = subj[:22]
+                    if key_dedup in seen_titles: continue
+                    seen_titles.add(key_dedup)
+                    items.append({
+                        "title": title_full, "sub": f"{nm}({c}) · {mkt_lbl} · {cat}",
+                        "verify": "已確認", "level": lvl, "time_str": tm_s, "ts_sort": ts_sort,
+                        "is_watch": is_watch, "is_official": True, "url": "https://mops.twse.com.tw/mops/web/t05sr01_1"
+                    })
+        except Exception:
+            continue
+
+    try:
+        r_cn = requests.get("https://api.cnyes.com/media/api/v1/newslist/category/tw_stock?limit=35", headers=headers, timeout=6, verify=False)
+        if r_cn.status_code == 200:
+            data_list = r_cn.json().get("items", {}).get("data", [])
+            tz_tw = pytz.timezone("Asia/Taipei")
+            for it in data_list:
+                title = str(it.get("title", "")).strip()
+                if not title or any(nk in title for nk in noise_kw): continue
+                pub_ts = int(it.get("publishAt", 0) or 0)
+                dt_obj = datetime.datetime.fromtimestamp(pub_ts, tz_tw) if pub_ts > 0 else get_tw_now()
+                tm_s = dt_obj.strftime("%m/%d %H:%M")
+                ts_sort = dt_obj.strftime("%Y-%m-%d %H:%M")
+                mkt_tags = it.get("market", []) or []
+                codes_in = [str(m.get("code", "")).strip() for m in mkt_tags if len(str(m.get("code", "")).strip()) == 4 and str(m.get("code", "")).strip().isdigit()]
+                names_in = [f"{m.get('name', '')}({m.get('code', '')})" for m in mkt_tags if len(str(m.get("code", "")).strip()) == 4][:3]
+                lvl, is_watch, cat = _grade(title, codes_in, False)
+                if lvl == "低" and not is_watch: continue
+                key_dedup = title[:20]
+                if key_dedup in seen_titles: continue
+                seen_titles.add(key_dedup)
+                nid = it.get("newsId", "")
+                sub_l = "、".join(names_in) if names_in else "台股焦點"
+                items.append({
+                    "title": title, "sub": f"{sub_l} · 鉅亨快訊 · {cat}",
+                    "verify": "媒體快訊", "level": lvl, "time_str": tm_s, "ts_sort": ts_sort,
+                    "is_watch": is_watch, "is_official": False, "url": f"https://news.cnyes.com/news/id/{nid}" if nid else ""
+                })
+    except Exception:
+        pass
+
+    items.sort(key=lambda x: (1 if x["is_watch"] else 0, 1 if x["level"] == "高" else 0, x["ts_sort"]), reverse=True)
+    return items[:limit]
+
+# ==========================================
+# 2. 即時報價、類股結構（含 B1 類股成交值比重）、廣度與美股（含 ES/NQ/ZN=F）
 # ==========================================
 def parse_mis_price(item, is_index=False):
     def to_f(val):
@@ -272,9 +420,15 @@ def fetch_mis_realtime_core16():
 
 @st.cache_data(ttl=180, show_spinner=False)
 def fetch_market_sector_indices() -> dict:
-    out = {"elec_chg": None, "semi_chg": None, "fin_chg": None, "non_ef_chg": None, "date_iso": ""}
+    """v65.4 強化 (B1)：同步抓取各類股漲跌幅 (MI_INDEX) 與成交值佔比 (BFIAMU)"""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    out = {
+        "elec_chg": None, "semi_chg": None, "fin_chg": None, "non_ef_chg": None,
+        "elec_val_pct": None, "semi_val_pct": None, "fin_val_pct": None, "non_ef_val_pct": None,
+        "date_iso": ""
+    }
     try:
-        r = requests.get("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?type=IND&response=json", headers={"User-Agent": "Mozilla/5.0"}, timeout=5, verify=False)
+        r = requests.get("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?type=IND&response=json", headers=headers, timeout=5, verify=False)
         if r.status_code == 200:
             j = r.json()
             out["date_iso"] = parse_roc_or_iso_date(j.get("date", ""))
@@ -296,13 +450,41 @@ def fetch_market_sector_indices() -> dict:
                     elif ("未含金融電子" in nm) or ("非金電" in nm): out["non_ef_chg"] = round(val, 2)
     except Exception:
         pass
+
+    # B1：證交所 BFIAMU 各類股成交金額比重（電子＋金融＋非金電 = 100% 大盤）
+    try:
+        r_bf = requests.get("https://www.twse.com.tw/rwd/zh/afterTrading/BFIAMU?response=json", headers=headers, timeout=5, verify=False)
+        if r_bf.status_code == 200:
+            j_bf = r_bf.json()
+            rows_bf = j_bf.get("data", []) or next((tb.get("data", []) for tb in j_bf.get("tables", []) if len(tb.get("data", [])) > 10), [])
+            e_v = s_v = f_v = n_v = 0.0
+            for row in rows_bf:
+                if len(row) < 3: continue
+                nm = str(row[0]).strip().replace(" ", "")
+                try:
+                    amt = float(str(row[2]).replace(",", "").strip() or 0)
+                except Exception:
+                    continue
+                if amt <= 0: continue
+                if nm in ["電子類指數", "電子工業類指數"]: e_v = amt
+                elif nm in ["半導體類指數", "半導體業類指數"]: s_v = amt
+                elif nm in ["金融保險類指數", "金融保險業類指數"]: f_v = amt
+                elif ("未含金融電子" in nm) or ("非金電" in nm): n_v = amt
+            tot_v = e_v + f_v + n_v
+            if tot_v > 0 and e_v > 0:
+                out["elec_val_pct"] = round((e_v / tot_v) * 100.0, 1)
+                if s_v > 0: out["semi_val_pct"] = round((s_v / tot_v) * 100.0, 1)
+                if f_v > 0: out["fin_val_pct"] = round((f_v / tot_v) * 100.0, 1)
+                if n_v > 0: out["non_ef_val_pct"] = round((n_v / tot_v) * 100.0, 1)
+    except Exception:
+        pass
     return out
 
 @st.cache_data(ttl=180, show_spinner=False)
 def fetch_market_prices_fast():
     headers = {"User-Agent": "Mozilla/5.0"}
     price_dict = {}
-    twii_fmtqik = {"close": 0.0, "prev_close": 0.0, "chg_pct": 0.0, "date_iso": "", "val_yi": 0.0, "val_map": {}}
+    twii_fmtqik = {"close": 0.0, "prev_close": 0.0, "chg_pct": 0.0, "date_iso": "", "val_yi": 0.0, "val_date_iso": "", "val_map": {}}
     track_etfs = {"0050", "00631L", "00400A", "00985B", "00933B", "00687B", "00713"}
 
     try:
@@ -323,7 +505,7 @@ def fetch_market_prices_fast():
                 twii_fmtqik = {
                     "close": round(idx_c, 2), "prev_close": round(prev_idx, 2),
                     "chg_pct": round((idx_chg / max(1.0, prev_idx)) * 100.0, 2),
-                    "date_iso": d_iso, "val_yi": val_map.get(d_iso, 0.0), "val_map": val_map
+                    "date_iso": d_iso, "val_yi": val_map.get(d_iso, 0.0), "val_date_iso": d_iso, "val_map": val_map
                 }
     except Exception:
         pass
@@ -335,7 +517,20 @@ def fetch_market_prices_fast():
             j_mi = r_mi.json()
             mi_date = parse_roc_or_iso_date(j_mi.get("date", ""))
             for tbl in j_mi.get("tables", []):
-                if "漲跌證券數" in str(tbl.get("title", "")):
+                t_title = str(tbl.get("title", ""))
+                if "大盤統計資訊" in t_title:
+                    for row in tbl.get("data", []):
+                        if len(row) >= 2 and ("總計" in str(row[0]) or "1.一般股票" in str(row[0])):
+                            try:
+                                v_yi = round(float(str(row[1]).replace(",", "").strip()) / 1e8, 1)
+                                if v_yi > 500 and mi_date >= twii_fmtqik.get("val_date_iso", ""):
+                                    twii_fmtqik["val_yi"] = v_yi
+                                    twii_fmtqik["val_date_iso"] = mi_date
+                                    twii_fmtqik["val_map"][mi_date] = v_yi
+                                    break
+                            except Exception:
+                                pass
+                if "漲跌證券數" in t_title:
                     u_cnt, u_lim, d_cnt, d_lim = 0, 0, 0, 0
                     for row in tbl.get("data", []):
                         lbl = str(row[0]).strip()
@@ -346,7 +541,6 @@ def fetch_market_prices_fast():
                             elif "下跌" in lbl: d_cnt, d_lim = int(m.group(1)), int(m.group(2))
                     if (u_cnt + d_cnt) > 200:
                         mi_breadth = {"date_iso": mi_date, "up_cnt": u_cnt, "limit_up": u_lim, "dn_cnt": d_cnt, "limit_down": d_lim, "adv_ratio_pct": round((u_cnt / max(1, u_cnt + d_cnt)) * 100.0, 1)}
-                    break
     except Exception:
         pass
 
@@ -416,8 +610,7 @@ def fetch_market_prices_fast():
 
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_us_sectors_and_leaders():
-    """v65.2 強化：同步抓取 ES=F（標普期指電子盤）與 NQ=F，並保留盤後獨立漲跌幅供紅漲綠跌上色"""
-    all_syms = ["%5EVIX", "%5ESOX", "%5ETNX", "%5EGSPC", "%5EIXIC", "%5EDJI", "NQ=F", "ES=F", "SGOV", "HYG", "LQD"]
+    all_syms = ["%5EVIX", "%5ESOX", "%5ETNX", "ZN=F", "%5EGSPC", "%5EIXIC", "%5EDJI", "NQ=F", "ES=F", "SGOV", "HYG", "LQD"]
     for etf_sym, _, leaders in US_SECTOR_DEFINITIONS:
         all_syms.append(etf_sym)
         for l_sym, _ in leaders:
@@ -473,14 +666,17 @@ def fetch_us_sectors_and_leaders():
     sector_list.sort(key=lambda x: x["chg_pct"], reverse=True)
     return {
         "session_tag": us_session_tag, "holiday_info": holiday_info, "quotes": quotes_map,
-        "tnx_val": tnx_val, "tnx_chg": tnx_chg, "nq_chg": nq_chg, "es_chg": es_chg, "es_close": es_close,
+        "tnx_val": tnx_val, "tnx_chg": tnx_chg,
+        "tnx_date_iso": tnx_q.get("date_iso", ""), "tnx_time": tnx_q.get("time", ""),
+        "zn_chg": quotes_map.get("ZN=F", {}).get("chg_pct", None),
+        "nq_chg": nq_chg, "es_chg": es_chg, "es_close": es_close,
         "hyg_chg": hyg_chg, "lqd_chg": lqd_chg, "credit_spread_alert": credit_spread_alert, "credit_spread_str": credit_spread_str,
         "top_up_sectors": [x["summary"] for x in sector_list[:3]],
         "bot_dn_sectors": [x["summary"] for x in sorted(sector_list, key=lambda x: x["chg_pct"])[:2]]
     }
 
 # ==========================================
-# 3. 夜盤 4 時段時間感知路由（新增鉅亨網 cnyes 即時備援）＋ 特定法人 ＋ Max OI
+# 3. 夜盤 4 時段路由 ＋ 特定法人 ＋ Max OI ＋ 上櫃法人 ＋ 融資 T-1
 # ==========================================
 def classify_night_session_window(now_tw) -> tuple[str, str]:
     wd = now_tw.weekday()
@@ -586,14 +782,14 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
         "pc_ratio": 80.0, "warrant_hedge_yi": 0.0, "twse_date": "",
         "spot_fini_yi": 0.0, "spot_sitc_yi": 0.0, "spot_dealer_self_yi": 0.0, "spot_total_yi": 0.0,
         "spot_fini_consec": 0, "spot_fini_consec_sum": 0.0, "spot_fini_5d_sum": 0.0, "spot_valid": False,
+        "otc_spot_valid": False, "otc_fini_yi": 0.0, "otc_sitc_yi": 0.0, "otc_dealer_yi": 0.0, "otc_total_yi": 0.0,
         "margin_balance_yi": 0.0, "margin_chg_yi": 0.0, "margin_2d_chg_yi": 0.0, "margin_2d_pct": 0.0,
-        "margin_30d_dd_pct": 0.0, "margin_src": "自動讀取中",
+        "margin_30d_dd_pct": 0.0, "margin_src": "自動讀取中", "margin_date": "", "margin_is_t1": False,
         "top5_spec_net": None, "top10_spec_net": None, "top_spec_all_10": None, "top_spec_date": "", "top_spec_valid": False,
         "max_oi_call_strike": None, "max_oi_call_oi": 0, "max_oi_put_strike": None, "max_oi_put_oi": 0,
         "max_oi_contract": "", "max_oi_valid": False
     }
 
-    # A. 選擇權 PCR
     pcr_ok = False
     try:
         r_p = requests.get("https://openapi.taifex.com.tw/v1/PutCallRatio", headers=headers, timeout=5, verify=False)
@@ -619,7 +815,6 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
         except Exception:
             pass
 
-    # B. 並發回溯近 20 交易日 BFI82U
     cand_dates = []
     for d_back in range(0, 32):
         chk_dt = now_tw - datetime.timedelta(days=d_back)
@@ -665,7 +860,26 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
         res["spot_fini_consec"], res["spot_fini_consec_sum"] = consec_sp, round(consec_sum, 1)
         res["spot_fini_5d_sum"] = round(sum(x[1] for x in spot_days_full[:5]), 1)
 
-    # C. 大台＋小台三大法人
+    for d_back in range(0, 4):
+        chk_dt = now_tw - datetime.timedelta(days=d_back)
+        if chk_dt.weekday() >= 5: continue
+        roc_d = f"{chk_dt.year - 1911}/{chk_dt.month:02d}/{chk_dt.day:02d}"
+        try:
+            r_otc = requests.get(f"https://www.tpex.org.tw/web/stock/3insti/3insti_summary/3itrdsum_result.php?l=zh-tw&t=D&d={roc_d}&o=json", headers=headers, timeout=4, verify=False)
+            if r_otc.status_code == 200 and r_otc.json().get("aaData"):
+                for row in r_otc.json()["aaData"]:
+                    nm = str(row[0]).strip()
+                    val_yi = round(float(str(row[3]).replace(",", "").strip()) / 1e8, 2)
+                    if "外資" in nm and "合計" in nm: res["otc_fini_yi"] = val_yi
+                    elif "投信" in nm: res["otc_sitc_yi"] = val_yi
+                    elif "自營" in nm and "合計" in nm: res["otc_dealer_yi"] = val_yi
+                    elif "三大法人合計" in nm: res["otc_total_yi"] = val_yi
+                if res["otc_total_yi"] != 0 or res["otc_fini_yi"] != 0:
+                    res["otc_spot_valid"] = True
+                    break
+        except Exception:
+            continue
+
     fut_ok = False
     try:
         r_fut = requests.post("https://www.taifex.com.tw/cht/3/futContractsDateDown", data={"queryStartDate": (now_tw - datetime.timedelta(days=14)).strftime("%Y/%m/%d"), "queryEndDate": now_tw.strftime("%Y/%m/%d")}, headers=headers, timeout=6, verify=False)
@@ -763,7 +977,6 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
 
     res.update(_fetch_taifex_top_traders_and_max_oi(now_tw, headers))
 
-    # D1. 台指期日盤與期現貨價差
     tx_ok = False
     try:
         r_mis = requests.post(
@@ -807,13 +1020,11 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
     if not tx_ok:
         res["basis_src"] = f"跨日待盤後同步(現貨{twii_date_iso})"
 
-    # D2. 🌙 夜盤 4 時段路由（v65.2 新增鉅亨網 cnyes 即時 API 優先備援）
     if night_window == "NIGHT_LIVE":
         live_hit = False
         open_dt_tw = pytz.timezone("Asia/Taipei").localize(datetime.datetime.strptime(f"{night_open_iso} 15:00:00", "%Y-%m-%d %H:%M:%S"))
         open_ts = int(open_dt_tw.timestamp())
 
-        # 通道 1：鉅亨網 cnyes 即時台指期夜盤（海外雲端友善）
         try:
             r_cn = requests.get("https://ws.api.cnyes.com/ws/api/v1/quote/quotes/TWF:TXFA:FUTURES,TWF:TXF:FUTURES", headers={"User-Agent": "Mozilla/5.0"}, timeout=4, verify=False)
             if r_cn.status_code == 200:
@@ -831,7 +1042,6 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
         except Exception:
             pass
 
-        # 通道 2：期交所 MIS 即時夜盤 (MarketType=1)
         if not live_hit:
             try:
                 r_ah = requests.post(
@@ -870,7 +1080,6 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
         if not live_hit:
             res["night_src"] = "夜盤交易中(雲端即時受限，改看NQ或側邊欄手動輸入)"
     else:
-        night_cands = []
         try:
             st_ah = (now_tw - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
             r_ah3 = requests.get(f"https://api.finmindtrade.com/api/v4/data?dataset=TaiwanFuturesDaily&data_id=TX&start_date={st_ah}", timeout=5, verify=False)
@@ -884,28 +1093,23 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
                     if abs(n_pct) < 0.001 and abs(n_chg) > 0:
                         n_pct = round((n_chg / max(1.0, n_last - n_chg)) * 100.0, 2)
                     if n_last > 5000:
-                        night_cands.append({"date": ld_ah, "close": round(n_last, 0), "chg": round(n_chg, 0), "pct": round(n_pct, 2), "time": f"{ld_ah} 05:00結算", "src": "FinMind夜盤結算"})
+                        res["night_valid"] = True
+                        res["night_tx_close"], res["night_tx_chg"], res["night_tx_chg_pct"] = round(n_last, 0), round(n_chg, 0), round(n_pct, 2)
+                        res["night_tx_time"], res["night_src"] = f"{ld_ah} 05:00結算", "FinMind夜盤結算"
+                        if night_window == "DAY_REFLECTED":
+                            res["night_is_stale"] = True
+                        elif night_window == "PRE_MARKET":
+                            min_ok_d = (now_tw.date() - datetime.timedelta(days=3 if now_tw.weekday() == 0 else 1)).strftime("%Y-%m-%d")
+                            res["night_is_stale"] = bool(ld_ah < min_ok_d)
+                        else:
+                            res["night_is_stale"] = False
         except Exception:
             pass
-        if night_cands:
-            best_n = night_cands[0]
-            res["night_valid"] = True
-            res["night_tx_close"], res["night_tx_chg"], res["night_tx_chg_pct"] = best_n["close"], best_n["chg"], best_n["pct"]
-            res["night_tx_time"], res["night_src"] = best_n["time"], best_n["src"]
-            if night_window == "DAY_REFLECTED":
-                res["night_is_stale"] = True
-            elif night_window == "PRE_MARKET":
-                min_ok_d = (now_tw.date() - datetime.timedelta(days=3 if now_tw.weekday() == 0 else 1)).strftime("%Y-%m-%d")
-                res["night_is_stale"] = bool(best_n["date"] < min_ok_d)
-            else:
-                res["night_is_stale"] = False
 
     if not res["night_is_live_mis"]:
         nq_live = fetch_yahoo_v8_realtime("NQ=F", decimals=2)
         if nq_live: res["night_nq_chg"] = nq_live.get("chg_pct", 0.0)
 
-    # E. 真實大盤融資曲線
-    mgn_ok = False
     try:
         st_m = (now_tw - datetime.timedelta(days=55)).strftime("%Y-%m-%d")
         r_m = requests.get(f"https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockTotalMarginPurchaseShortSale&start_date={st_m}", timeout=6, verify=False)
@@ -917,11 +1121,15 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
                 scale = 1e8 if np.median(vals) > 1e10 else (1e5 if np.median(vals) > 1e6 else 1.0)
                 vals_yi = vals / scale
                 cur_yi, prev1_yi, prev2_yi, hi30_yi = float(vals_yi[-1]), float(vals_yi[-2]), float(vals_yi[-3]), float(np.max(vals_yi[-30:]))
+                m_date = str(df_mm["date"].iloc[-1])
                 res["margin_balance_yi"], res["margin_chg_yi"] = round(cur_yi, 1), round(cur_yi - prev1_yi, 1)
                 res["margin_2d_chg_yi"] = round(cur_yi - prev2_yi, 1)
                 res["margin_2d_pct"] = round(((cur_yi - prev2_yi) / max(1.0, prev2_yi)) * 100.0, 2)
                 res["margin_30d_dd_pct"] = round(((hi30_yi - cur_yi) / max(1.0, hi30_yi)) * 100.0, 2)
-                res["margin_src"], mgn_ok = f"FinMind信用曲線({df_mm['date'].iloc[-1]})", True
+                res["margin_date"] = m_date
+                res["margin_is_t1"] = bool(twii_date_iso and m_date < twii_date_iso)
+                t1_tag = "・T-1" if res["margin_is_t1"] else ""
+                res["margin_src"] = f"FinMind信用曲線({m_date}{t1_tag})"
     except Exception:
         pass
     return res
