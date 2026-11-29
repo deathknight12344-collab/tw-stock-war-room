@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import datetime, os, json, time, re, importlib
 
-st.set_page_config(page_title="台股每日戰情室 v65.2", page_icon="🚨", layout="wide", initial_sidebar_state="auto")
+st.set_page_config(page_title="台股每日戰情室 v65.4", page_icon="🚨", layout="wide", initial_sidebar_state="auto")
 
 st.markdown("""
 <style>
@@ -66,12 +66,14 @@ from config_events import (
 from data_engine import (
     fetch_dynamic_msci_data, fetch_mis_realtime_core16, fetch_market_prices_fast,
     fetch_us_sectors_and_leaders, fetch_auto_derivatives_and_margin_v63,
+    fetch_daily_breaking_news_and_mops,
     compute_dynamic_market_forecast, fetch_and_analyze_fleet_fast,
     fetch_tdcc_weekly_delta_ondemand, fetch_stock_margin_short_sbl_batch,
     fetch_ondemand_stocks_detail, fetch_pair_swap_history,
     scan_all_stocks_on_demand, fetch_all_monthly_revenue_df_on_demand, verify_24m_first_breakout_batch
 )
 from charts_ui import (
+    build_breaking_news_wall_html,
     evaluate_bond_4_sentinels, build_bond_4_sentinels_html,
     build_intraday_timeline_banner_html, evaluate_crash_and_bottom_radar_v244,
     build_daily_summary_and_3day_card_html, build_event_timeline_svg_html,
@@ -84,9 +86,10 @@ from charts_ui import (
 ZOOM_OPT_MAP = {"自適應 (預設)": "auto", "🔍 1.5x 放大": "1.5x", "🔎 2.0x 超大": "2.0x"}
 
 # ==========================================
-# 個人持股設定永久存取（v65.2：00400A 清零、台幣現金 50.64 萬、新增 00933B 與哨兵 B）
+# 個人持股設定與戰情覆盤紀錄本永久存取 (v65.4)
 # ==========================================
 PORTFOLIO_STATE_FILE = "portfolio_state.json"
+REVIEW_LOG_FILE = "review_log.json"
 DEFAULT_PORTFOLIO_STATE = {
     "lots_00985b": 25.0,
     "cost_00985b": 10.42,
@@ -127,6 +130,25 @@ def save_portfolio_state(state_dict: dict) -> bool:
     except Exception:
         return False
 
+def load_review_logs() -> list[dict]:
+    if os.path.exists(REVIEW_LOG_FILE):
+        try:
+            with open(REVIEW_LOG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+    return []
+
+def save_review_logs(logs: list[dict]) -> bool:
+    try:
+        with open(REVIEW_LOG_FILE, "w", encoding="utf-8") as f:
+            json.dump(logs[-50:], f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
 def apply_2lot_budget_filter(df: pd.DataFrame, budget_wan: float, only_2lot: bool) -> pd.DataFrame:
     if df is None or df.empty or "現價" not in df.columns:
         return df
@@ -144,14 +166,15 @@ pf_saved = load_portfolio_state()
 # ==========================================
 now_tw_dt = get_tw_now()
 now_str = now_tw_dt.strftime("%Y-%m-%d %H:%M:%S")
-st.markdown("## 🚨 台股每日戰情室 v65.2 (高毛利三率＋債市四哨兵＋2張預算快篩＋淘金客 v25.0)")
+st.markdown("## 🚨 台股每日戰情室 v65.4 (資金佔比＋Top20 DNA＋超跌補漲池＋以損定倉＋淘金客 v25.1)")
 
 btn_c1, btn_c2, btn_c3, btn_c4 = st.columns([1.8, 2.0, 1.5, 1.7])
-if btn_c1.button("⚡ 秒速刷新大盤與四水庫 (2秒)", use_container_width=True):
+if btn_c1.button("⚡ 秒速刷新大盤與快訊 (2秒)", use_container_width=True):
     fetch_mis_realtime_core16.clear()
     fetch_market_prices_fast.clear()
     fetch_us_sectors_and_leaders.clear()
     fetch_auto_derivatives_and_margin_v63.clear()
+    fetch_daily_breaking_news_and_mops.clear()
     st.rerun()
 
 trigger_layer2_top = btn_c2.button("🚀 啟動／重掃全台個股池 (Layer 2)", type="primary", use_container_width=True, key="btn_l2_top")
@@ -164,10 +187,11 @@ if btn_c3.button("🔄 全域清快取重抓", use_container_width=True):
 
 auto_refresh = btn_c4.checkbox("⏱️ 每 20 秒自動刷新大盤", value=False)
 
-# ================= LAYER 1：秒開大盤與個人核心資產 =================
-with st.spinner("⚡ Layer 1 秒開載入中：大盤對時、鉅亨網夜盤、債市四哨兵、ES/NQ電子盤與四水庫..."):
+# ================= LAYER 1：秒開大盤、重磅快訊與個人核心資產 =================
+with st.spinner("⚡ Layer 1 秒開載入中：大盤對時、類股資金佔比、重磅新聞快訊牆、債市四哨兵與四水庫..."):
     fleet = fetch_and_analyze_fleet_fast()
     us_data = fetch_us_sectors_and_leaders()
+    news_items = fetch_daily_breaking_news_and_mops(limit=24)
 
 deriv = fleet["deriv"]
 etf_m = fleet["etf_metrics"]
@@ -187,7 +211,7 @@ fx_stopped_dep = bool(fx_chg_ntd <= 0.0)
 macro_withdrawal_alert = bool((tnx_val >= 5.0 or us_data.get("credit_spread_alert", False)) and fx_now >= 32.50)
 
 def _run_layer2_scan():
-    with st.spinner("🔍 Layer 2 執行中：掃描全台 ~170 檔非殭屍股 K 線、三率(毛/營/淨)、上市櫃控倉、真實當沖率與穀倉..."):
+    with st.spinner("🔍 Layer 2 執行中：掃描全台 ~170 檔非殭屍股 K 線、三率/PR排名、Top20 DNA、超跌補漲池與法說警示..."):
         st.session_state["v65_scan_data"] = scan_all_stocks_on_demand(fleet["twii_20d_ret"], macro_withdrawal_alert)
 
 if trigger_layer2_top:
@@ -197,6 +221,7 @@ scan_data = st.session_state.get("v65_scan_data", None)
 price_dict_active = scan_data["price_dict"] if scan_data else fast_prices
 all_scanned_details = scan_data["all_details"] if scan_data else {}
 msci_data = scan_data["msci_data"] if scan_data else fetch_dynamic_msci_data(1)
+top20_dna = scan_data.get("top20_dna", {}) if scan_data else {}
 
 # ================= 左側雙階讀取覆寫控制台 =================
 with st.sidebar:
@@ -344,7 +369,12 @@ forecast = compute_dynamic_market_forecast(
     shares_3711_short=sb_shares_3711_short, fish_3711_price=sb_fish_3711,
     night_pct_override=night_pct_ov
 )
-bond_sentinels = evaluate_bond_4_sentinels(tnx_val, fx_now, etf_m, fleet.get("bond_nav", {}), fed_cut_signal=sb_fed_cut_signal)
+bond_sentinels = evaluate_bond_4_sentinels(
+    tnx_val, fx_now, etf_m, fleet.get("bond_nav", {}),
+    fed_cut_signal=sb_fed_cut_signal,
+    tnx_date_iso=us_data.get("tnx_date_iso", ""),
+    zn_chg=us_data.get("zn_chg")
+)
 
 t_min_now = now_tw_dt.hour * 60 + now_tw_dt.minute
 
@@ -411,6 +441,7 @@ if scan_data:
     df_orbit = scan_data["df_orbit"]
     df_long_bc = prioritize_granary_and_armor_df(scan_data["df_long_bc"], macro_withdrawal_alert, "波段總分")
     df_long_turn = prioritize_granary_and_armor_df(scan_data["df_long_turn"], macro_withdrawal_alert, "波段總分")
+    df_oversold = scan_data.get("df_oversold", pd.DataFrame())
     df_granary_audit = scan_data["df_granary"]
     df_msci_audit = scan_data["df_msci"]
     tw_hot_sec_info = compute_tw_hot_sectors(scan_data["sec_recs"])
@@ -420,17 +451,17 @@ if scan_data:
     else:
         df_launch_fund, df_launch_pure = pd.DataFrame(), pd.DataFrame()
 else:
-    df_launch = df_pullback = df_orbit = df_long_bc = df_long_turn = df_granary_audit = df_msci_audit = df_launch_fund = df_launch_pure = pd.DataFrame()
+    df_launch = df_pullback = df_orbit = df_long_bc = df_long_turn = df_oversold = df_granary_audit = df_msci_audit = df_launch_fund = df_launch_pure = pd.DataFrame()
     tw_hot_sec_info = {"hot_html": "", "cold_html": "", "top1_name": "待掃描"}
 
 # ==========================================
 # 六大功能分頁架構
 # ==========================================
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "🚨 總結＆雷達＆戰情包",
-    "⚖️ 債市哨兵＆換股＆四水庫",
+    "🚨 總結＆快訊牆＆戰情包",
+    "⚖️ 債市哨兵＆控倉＆覆盤",
     f"⚡ 短線旱地拔蔥榜 {'✅' if scan_data else '💤'}",
-    f"🏛️ 長線波段＆MSCI池 {'✅' if scan_data else '💤'}",
+    f"🏛️ 長線波段＆超跌補漲 {'✅' if scan_data else '💤'}",
     f"🌾 穀倉與防墊料專區 {'✅' if scan_data else '💤'}",
     f"📈 上市櫃月營收快篩 {'✅' if 'v65_rev_df' in st.session_state else '💤'}"
 ])
@@ -487,18 +518,31 @@ with tab1:
         target_00400a_low=target_400a_arg, short_3711_avg=sb_short_3711_avg
     ), unsafe_allow_html=True)
 
-    # 三軌戰情數據包匯出中心
-    st.markdown("### 🤖 【淘金客 v25.0 三軌戰情數據包匯出中心】（高毛利三率＋債市四哨兵＋右上角一鍵複製）")
+    # 每日重磅新聞 ＆ 官方重訊快訊牆
+    nw_c1, nw_c2 = st.columns([2.2, 3.8])
+    nw_c1.markdown("### 📰 【每日重磅新聞 ＆ 官方重訊快訊牆】")
+    news_filter_lbl = nw_c2.radio(
+        "快訊篩選",
+        ["🔥 全部重磅", "⭐ 我的持股＆新穀倉", "🏛️ 僅看官方重訊(已確認)"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="news_wall_filter"
+    )
+    nf_mode = "watch" if "持股" in news_filter_lbl else ("official" if "官方重訊" in news_filter_lbl else "all")
+    st.markdown(build_breaking_news_wall_html(news_items, filter_mode=nf_mode), unsafe_allow_html=True)
+
+    # 三軌戰情數據包匯出中心（對接淘金客 v25.1）
+    st.markdown("### 🤖 【淘金客 v25.1 三軌戰情數據包匯出中心】（資金佔比＋Top20 DNA＋PR排名＋反證檢核）")
     pkg_tab_0, pkg_tab_a, pkg_tab_b = st.tabs([
-        "🌍 按鈕 0：大盤全景＆債市四哨兵包（含 ES/NQ/OTC背離）",
-        "🛡️ 按鈕 A：初篩海選／守門員快篩（含三率/上市櫃/2張預算）",
-        "🏆 按鈕 B：決選 PK 比賽深檢（1～5 檔＋三率三升＋資券借）"
+        "🌍 按鈕 0：大盤全景＆債市四哨兵包（含資金佔比/DNA/新聞）",
+        "🛡️ 按鈕 A：初篩海選／守門員快篩（含三率/PR/法說/2張預算）",
+        "🏆 按鈕 B：決選 PK 比賽深檢（1～5 檔＋投信5日＋反證檢核）"
     ])
 
     with pkg_tab_0:
         p0_c1, p0_c2 = st.columns([2.2, 3.8])
         inc_pf_0 = p0_c1.checkbox("💧 附帶個人四水庫與鎖定紀律快照", value=True, key="pkg0_inc_pf")
-        p0_c2.caption("💡 專供貼給《淘金客 v25.0》啟動【模式 0 大盤全景總控】，已內嵌成交額、ES/NQ、OTC 背離差、債市四大哨兵與夜盤狀態。")
+        p0_c2.caption("💡 專供貼給《淘金客 v25.1》啟動【模式 0 大盤全景總控】，已內嵌類股資金佔比、Top 20 DNA、債市四哨兵與重磅新聞。")
         pkg0_txt = build_market_panorama_package_v244(
             fleet, radar, deriv_eff, us_data, breadth, forecast,
             upcoming_ev_rows, now_str,
@@ -506,7 +550,7 @@ with tab1:
             sb_maint, sb_basis, sb_consec_cover, sb_cover_3d,
             sb_limit_up, sb_limit_dn, sb_ban_active, days_since_ban,
             fx_stopped_dep, portfolio_summary=portfolio_summary_obj, include_portfolio=inc_pf_0,
-            bond_sentinels=bond_sentinels
+            bond_sentinels=bond_sentinels, news_items=news_items, top20_dna=top20_dna
         )
         st.code(pkg0_txt, language="text")
 
@@ -520,7 +564,7 @@ with tab1:
             manual_a_fast = a_top2.text_input("⌨️ 或直接輸入 1～6 檔 4 碼代號海選（逗號分隔）", value="", placeholder="例：2330, 3711, 2454, 2383, 2881", key="mode_a_manual_fast")
             man_a_codes = list(dict.fromkeys(re.findall(r"\b(\d{4})\b", manual_a_fast)))[:6]
             if man_a_codes and st.button("⚡ 按需補抓並生成【模式 A 守門員快篩包】", type="primary", key="btn_gen_a_fast"):
-                with st.spinner(f"正在補抓 {', '.join(man_a_codes)} 三率、真實當沖率與大戶週變動..."):
+                with st.spinner(f"正在補抓 {', '.join(man_a_codes)} 三率、法說、投信5日、真實當沖率與大戶週變動..."):
                     det_a = fetch_ondemand_stocks_detail(tuple(man_a_codes), fleet["twii_20d_ret"], macro_withdrawal_alert)
                     tdcc_a = fetch_tdcc_weekly_delta_ondemand(tuple(man_a_codes))
                     msbl_a = fetch_stock_margin_short_sbl_batch(tuple(man_a_codes))
@@ -531,13 +575,15 @@ with tab1:
             union_codes = list(dict.fromkeys(
                 (df_launch_fund["代碼"].tolist() if not df_launch_fund.empty else []) +
                 (df_pullback["代碼"].tolist() if not df_pullback.empty else []) +
+                (df_oversold["代碼"].tolist() if not df_oversold.empty else []) +
                 (df_long_bc["代碼"].tolist() if not df_long_bc.empty else []) +
                 (df_msci_audit[df_msci_audit["MSCI異動別"].str.contains("新增", na=False)]["代碼"].tolist() if not df_msci_audit.empty else []) +
                 (df_granary_audit[~df_granary_audit["代碼"].isin(OLD_GRANARY_ODM_WATCH)]["代碼"].tolist() if not df_granary_audit.empty else []) +
                 (df_long_turn["代碼"].tolist() if not df_long_turn.empty else [])
             ))
             pool_map = {
-                f"🌟 跨榜聯集海選：全部初篩強股＆新穀倉＆MSCI ({len(union_codes)}檔)": union_codes,
+                f"🌟 跨榜聯集海選：全部初篩強股＆超跌補漲＆新穀倉 ({len(union_codes)}檔)": union_codes,
+                f"🔥 超跌高成長未補漲池 (20D<=-20%・YoY>=20%) ({len(df_oversold)}檔)": df_oversold["代碼"].tolist() if not df_oversold.empty else [],
                 f"🔥 短線表1-A：有基之彈旱地拔蔥 ({len(df_launch_fund)}檔)": df_launch_fund["代碼"].tolist() if not df_launch_fund.empty else [],
                 f"🎭 短線表1-B：純技術旱地拔蔥 ({len(df_launch_pure)}檔)": df_launch_pure["代碼"].tolist() if not df_launch_pure.empty else [],
                 f"🎯 短線表二：N字洗盤低接 ({len(df_pullback)}檔)": df_pullback["代碼"].tolist() if not df_pullback.empty else [],
@@ -575,7 +621,7 @@ with tab1:
                 sel_b_lbl = pa_c3.selectbox("📑 自動切批切換", batch_opts, key="mode_a_batch")
                 b_idx = batch_opts.index(sel_b_lbl)
                 batch_codes = pool_codes[b_idx * batch_sz : (b_idx + 1) * batch_sz]
-                fetch_a_tdcc = st.checkbox("📡 補抓本批 FinMind 大戶＆精準當沖", value=False, key="mode_a_tdcc")
+                fetch_a_tdcc = st.checkbox("📡 補抓本批 FinMind 大戶＆投信5日＆精準當沖", value=False, key="mode_a_tdcc")
                 custom_a = st.multiselect("✏️ 可跨榜增減微調本批匯出標的（上限 6 檔）：", options=pool_codes, default=batch_codes, max_selections=6, format_func=lambda c: f"{c} {all_scanned_details[c]['_raw_name']} ({all_scanned_details[c]['現價']})", key=f"mode_a_ms_{sel_pool_k}_{b_idx}_{only_2lot_a}")
                 final_a_codes = custom_a if custom_a else batch_codes
                 live_tdcc_a = fetch_tdcc_weekly_delta_ondemand(tuple(final_a_codes)) if fetch_a_tdcc else {}
@@ -592,15 +638,15 @@ with tab1:
             sel_b_codes = pb_c1.multiselect("🎯 勾選比賽／決選標的（最多 5 檔；庫存股自動帶入成本與停損）：", options=all_opt_codes, default=default_b, max_selections=5, format_func=lambda c: f"{c} {all_scanned_details[c]['_raw_name']} ({all_scanned_details[c]['現價']})", key="mode_b_ms")
             manual_b_str = pb_c2.text_input("⌨️ 或手動輸入 1～5 檔 4 碼代號（逗號分隔）", value="", placeholder="例：3711, 2330, 2454, 2383", key="mode_b_manual")
         else:
-            st.caption("💡 免跑 Layer 2 亦可直接輸入 1～5 檔代號！按下生成將自動按需補抓完整 6 均線、週10/月5MA、三率三升、資券借四位階與真實當沖率。")
+            st.caption("💡 免跑 Layer 2 亦可直接輸入 1～5 檔代號！按下生成將自動按需補抓完整 6 均線、週10/月5MA、三率三升、投信5日/連買賣、資券借與反證檢核。")
             sel_b_codes = []
             manual_b_str = st.text_input("⌨️ 直接輸入 1～5 檔 4 碼代號（逗號分隔）", value="3711, 2330", placeholder="例：3711, 2330, 2454, 2881", key="mode_b_manual_fast")
 
         manual_b_codes = list(dict.fromkeys(re.findall(r"\b(\d{4})\b", manual_b_str)))[:5]
         target_b_codes = manual_b_codes if manual_b_codes else sel_b_codes
-        if st.button("⚡ 生成【淘金客 v25.0 模式 B 決選 PK 深檢包】（補抓三率三升 ＋ 資券借 ＋ 週月線 ＋ 真實當沖）", type="primary", key="btn_gen_mode_b"):
+        if st.button("⚡ 生成【淘金客 v25.1 模式 B 決選 PK 深檢包】（含投信5日＋三率三升＋資券借＋反證檢核）", type="primary", key="btn_gen_mode_b"):
             if target_b_codes:
-                with st.spinner(f"正在為 {', '.join(target_b_codes)} 補齊三率三升、均線/週月線、資券借四位階、真實當沖與大戶週變動..."):
+                with st.spinner(f"正在為 {', '.join(target_b_codes)} 補齊投信5日連買賣、三率三升、均線/週月線、資券借與真實當沖..."):
                     merged_b = dict(all_scanned_details)
                     missing_b = [c for c in target_b_codes if c not in merged_b]
                     if missing_b:
@@ -676,9 +722,8 @@ with tab1:
         ma_row("⑥ 月 36MA (極端系統底)", fleet["m_ma36"], "若美股引發二次崩跌之終極防禦底線")
     ]), use_container_width=True, hide_index=True)
 
-# ==================== TAB 2: 債市四大哨兵、換股計算機、短單分帳與最新四水庫 ====================
+# ==================== TAB 2: 債市四大哨兵、換股計算機、以損定倉、四水庫與覆盤紀錄本 ====================
 with tab2:
-    # 0. 債市四大自動監控哨兵看板
     st.markdown(build_bond_4_sentinels_html(bond_sentinels), unsafe_allow_html=True)
 
     st.markdown(f"#### ⚡ 【模組三之一：日月光短單獨立分帳監控 ＆ {sb_fish_3711:.0f} 元低接釣魚紀律（嚴禁 500 元以上追高）】")
@@ -693,7 +738,7 @@ with tab2:
         sl_cls = "short-ledger-stop" if trigger_exit else "short-ledger-ok"
         if trigger_exit:
             reason_s = f"跌破損益平衡價 ({sb_short_3711_be:.2f})" if hit_be else f"跌破 5MA 移動停利 ({ma5_3711:.2f})"
-            sl_status = f"🚨 【觸發獨立短單停損／停利警戒！】現價 {p_3711:.1f} 已{reason_s} ➔ 嚴守 v25.0 紀律 5 核對執行撤退，絕不變長單！"
+            sl_status = f"🚨 【觸發獨立短單停損／停利警戒！】現價 {p_3711:.1f} 已{reason_s} ➔ 嚴守 v25.1 紀律 5 核對執行撤退，絕不變長單！"
             active_line_str = f"防線 = 5MA {ma5_3711:.2f} 元 ／ 硬底線 {sb_short_3711_be:.2f} 元"
         elif trailing_ma5_active:
             active_line_str = f"已啟動【破 5MA 移動停利防線 = {ma5_3711:.2f} 元】（硬底線 {sb_short_3711_be:.2f} 元）"
@@ -716,7 +761,7 @@ with tab2:
     else:
         st.info(f"目前無進行中之換強短單部位；保留水庫四純現金 {sb_twd_cash_wan:.2f} 萬元，嚴禁 500 元以上追高日月光，鎖定 {sb_fish_3711:.0f} 元區間低接。")
 
-    st.markdown("#### ⚖️ 【模組三之二：通用雙股比價換龍頭計算機（對接 v25.0 折價 10%～15% 豁免門檻）】")
+    st.markdown("#### ⚖️ 【模組三之二：通用雙股比價換龍頭計算機（對接 v25.1 折價 10%～15% 豁免門檻）】")
     sw_p1, sw_p2, sw_p3 = st.columns([2.2, 1.4, 1.4])
     swap_preset = sw_p1.selectbox("🔄 選擇比價換股組合", ["🏦 玉山金(2884) 換 富邦金(2881) [金融換龍頭]", "🔬 聯發科(2454) vs 日月光(3711) [IC/封測比價]", "⚙️ 自訂任意兩檔比價"], key="swap_preset_sel")
     c_sell_def, c_buy_def = ("2884", "2881") if "玉山金" in swap_preset else (("2454", "3711") if "聯發科" in swap_preset else ("2884", "2881"))
@@ -734,14 +779,14 @@ with tab2:
         sc3.metric("當下換股比 (賣幾張換1張龍頭)", f"{pair_stat['curr_ratio']:.3f} 張", f"240日中位數 {pair_stat['median_ratio']:.3f} 張")
         sc4.metric("相對常態折價幅度", f"{pair_stat['discount_pct']:+.1f}%", "門檻：>= +10% ~ +15%")
         disc_v = pair_stat["discount_pct"]
-        if disc_v >= 15.0: pair_verdict = f"💎 【超值換龍頭綠燈！】折價 +{disc_v:.1f}% (≧15%)，符合 v25.0 紅燈豁免 (b)！"
+        if disc_v >= 15.0: pair_verdict = f"💎 【超值換龍頭綠燈！】折價 +{disc_v:.1f}% (≧15%)，符合 v25.1 紅燈豁免 (b)！"
         elif disc_v >= 10.0: pair_verdict = f"🟢 【達標換龍頭觀察區！】折價 +{disc_v:.1f}% (10%~15%)，可於 09:15 後分批換手！"
         elif disc_v >= 0.0: pair_verdict = f"🟡 【折價尚不足 (+{disc_v:.1f}%)】尚未達 10% 黃金門檻，建議觀望！"
         else: pair_verdict = f"🔴 【溢價不划算 ({disc_v:.1f}%)】目前換入龍頭比平常更貴，嚴禁盲目追換！"
         st.markdown(clean_html(f"""
         <div class="swap-card">
         • <b>📐 近 240 交易日比價區間</b>：最低 <b>{pair_stat['min_ratio']:.3f} 張</b> ～ 中位數 <b>{pair_stat['median_ratio']:.3f} 張</b> ～ 最高 <b>{pair_stat['max_ratio']:.3f} 張</b> ｜ 目前：<b>{pair_stat['curr_ratio']:.3f} 張 {nm_s} 換 1 張 {nm_b}</b><br>
-        • <b>🚦 v25.0 模組 0/18 比價裁決</b>：<b style="color:#00e676; font-size:15.5px;">{pair_verdict}</b>
+        • <b>🚦 v25.1 模組 0/18 比價裁決</b>：<b style="color:#00e676; font-size:15.5px;">{pair_verdict}</b>
         </div>
         """), unsafe_allow_html=True)
 
@@ -799,20 +844,81 @@ with tab2:
         {"水庫分類": "待收尾與已清空衛星部位", "核心組成": sat_desc, "即時市值(萬)": round((val_sat_semi+val_sat_400a)/10000, 1), "佔比(%)": round((val_sat_semi+val_sat_400a)/total_assets*100, 1)}
     ]), use_container_width=True, hide_index=True)
 
+    # B4：以損定倉張數試算器
+    st.markdown("#### 🎯 【模組三之五：以損定倉張數試算器（自動連動 ATR% 與停損價差）】")
+    ps_c1, ps_c2, ps_c3, ps_c4 = st.columns([1.2, 1.3, 1.3, 1.4])
+    ps_code = ps_c1.text_input("輸入 4 碼代號", value="3711", key="ps_code_in").strip()
+    det_ps = all_scanned_details.get(ps_code, {})
+    def_ent = float(det_ps.get("現價") or price_dict_active.get(ps_code, {}).get("close") or 150.0)
+    def_stp = float(det_ps.get("鋼鐵防線") or round(def_ent * 0.92, 1))
+    ps_entry = ps_c2.number_input("預計進場價 (元)", value=def_ent, min_value=1.0, step=1.0, format="%.2f", key=f"ps_ent_{ps_code}")
+    ps_stop = ps_c3.number_input("無條件停損價 (元)", value=min(def_stp, max(0.5, def_ent * 0.97)), min_value=0.1, step=1.0, format="%.2f", key=f"ps_stp_{ps_code}")
+    ps_max_loss = ps_c4.number_input("單筆最大容忍虧損 (元)", value=15000.0, min_value=1000.0, step=1000.0, format="%.0f", key="ps_loss_in")
+
+    risk_per_sh = max(0.01, ps_entry - ps_stop)
+    risk_pct = round((risk_per_sh / max(0.01, ps_entry)) * 100.0, 2)
+    sug_shares = int(ps_max_loss // risk_per_sh)
+    sug_lots = round(sug_shares / 1000.0, 2)
+    req_cash_wan = round((sug_shares * ps_entry) / 10000.0, 2)
+    atr_note_ps = f" ｜ 掃描 ATR%={det_ps['ATR%波動尺']}" if det_ps.get("ATR%波動尺") else ""
+    cash_ok_ps = "✅ 落於水庫四現金內" if req_cash_wan <= sb_twd_cash_wan else f"⚠️ 超出台幣現金 {sb_twd_cash_wan:.2f}萬（須縮減張數）"
+    st.markdown(clean_html(f"""
+    <div class="tab-guide-box" style="border-left-color:#a855f7;">
+    • <b>📐 試算結果（{ps_code} {det_ps.get('_raw_name', price_dict_active.get(ps_code, {}).get('name', ''))}）</b>：每股停損風險 <b>{risk_per_sh:.2f} 元 (-{risk_pct:.1f}%)</b>{atr_note_ps}<br>
+    • <b>🎯 建議買進上限</b>：<b style="color:#ffd54f; font-size:16px;">{sug_shares:,} 股（約 {sug_lots:.2f} 張）</b> ｜ 所需資金約 <b>{req_cash_wan:.2f} 萬元</b>（{cash_ok_ps}）
+    </div>
+    """), unsafe_allow_html=True)
+
+    # B6：極簡戰情覆盤紀錄本（呼應先檢討再重選）
+    st.markdown("#### 📝 【模組三之六：極簡戰情覆盤紀錄本（一鍵匯出近 5 筆給淘金客 v25.1 做勝率健檢）】")
+    rev_logs = load_review_logs()
+    rl_c1, rl_c2, rl_c3, rl_c4 = st.columns([1.1, 1.5, 1.2, 2.8])
+    rl_date = rl_c1.text_input("日期", value=now_tw_dt.strftime("%Y-%m-%d"), key="rl_d")
+    rl_act = rl_c2.text_input("代號與動作", value="", placeholder="例：3711 買300股 @474", key="rl_a")
+    rl_lamp = rl_c3.text_input("當下燈號", value=radar["lamp_short"], key="rl_l")
+    rl_why = rl_c4.text_input("一句進出場理由／檢討", value="", placeholder="例：紅燈淨降倉換強，守平衡價476.79", key="rl_w")
+
+    rb1, rb2 = st.columns([1.8, 4.2])
+    if rb1.button("💾 新增一筆覆盤紀錄", use_container_width=True, key="btn_add_rl"):
+        if rl_act.strip():
+            rev_logs.append({"日期": rl_date.strip(), "代號與動作": rl_act.strip(), "大盤燈號": rl_lamp.strip(), "理由與檢討": rl_why.strip()})
+            save_review_logs(rev_logs)
+            st.success("✅ 已記錄！")
+            st.rerun()
+        else:
+            st.warning("請先填寫「代號與動作」！")
+
+    if rev_logs:
+        st.dataframe(pd.DataFrame(rev_logs[::-1]), use_container_width=True, hide_index=True)
+        last5_lines = ["【近 5 筆戰情覆盤紀錄 ➔ 請淘金客 v25.1 先用 3 句話點出勝率盲點或紀律偏差】"]
+        for i_r, lg in enumerate(rev_logs[-5:], 1):
+            last5_lines.append(f"{i_r}. {lg['日期']} | {lg['大盤燈號']} | {lg['代號與動作']} | 理由：{lg['理由與檢討']}")
+        st.code("\n".join(last5_lines), language="text")
+    else:
+        st.caption("尚無覆盤紀錄，每次買賣填寫 1 行即可累積勝率覆盤資料。")
+
     with st.expander("📦 次要收合：0050／0050正2 紀錄（目前已全數清空 0 張）", expanded=False):
         st.caption(f"0050正2 (00631L) 現價：{etf_m['00631L']['p']:.2f} 元（5MA={etf_m['00631L'].get('ma5', 0):.2f} / 20MA={etf_m['00631L'].get('ma20', 0):.2f}）｜ 已全數清空，依模組 0 雙雷達控管。")
 
 # ==================== TAB 3: 短線旱地拔蔥榜 ====================
 with tab3:
     if not scan_data:
-        st.info("💤 【Layer 2 按需載入待機中】點下方按鈕才開始掃描全台 170 檔非殭屍股 K 線、三率(毛/營/淨)、上市櫃控倉與真實當沖率。")
+        st.info("💤 【Layer 2 按需載入待機中】點下方按鈕才開始掃描全台 170 檔非殭屍股 K 線、三率/PR排名、Top 20 DNA、法說警示與真實當沖率。")
         if st.button("🚀 立即啟動全台個股掃描 (Layer 2)", type="primary", key="btn_l2_tab3"):
             _run_layer2_scan()
             st.rerun()
     else:
+        if top20_dna.get("valid"):
+            st.markdown(clean_html(f"""
+            <div class="tab-guide-box" style="border-left-color:#f59e0b;">
+            <b>🏆 【A1 近 5 日漲幅 Top 20 反彈 DNA 儀表】</b>：{top20_dna['tag']}<br>
+            • <b>領漲前 5 強</b>：{top20_dna['top5_str']}
+            </div>
+            """), unsafe_allow_html=True)
+
         only_2lot_t3 = st.checkbox(f"🎯 僅看可買 ≧ 2 張之標的（依台幣現金 {sb_twd_cash_wan:.2f} 萬 ➔ 現價 ≦ {max_2lot_price:.0f} 元）", value=False, key="t3_2lot")
         if radar["master_state"] == "RED_LOCKED":
-            st.error(f"🚨 【淘金客 v25.0 紅燈鎖定（預警 {radar['w_count']}/5・落底 {radar['b_count']}/5）】嚴禁動用新現金追買！已自動排除高ADX空頭加速與 BIAS10>+12% 極度過熱股。")
+            st.error(f"🚨 【淘金客 v25.1 紅燈鎖定（預警 {radar['w_count']}/5・落底 {radar['b_count']}/5）】嚴禁動用新現金追買！已自動排除高ADX空頭加速與 BIAS10>+12% 極度過熱股。")
         elif radar["master_state"] == "YELLOW":
             st.warning("🟡 【黃燈前哨警戒】禁止追高並優先收網多頭衛星股，僅限新穀倉1／防彈衣且無3日事件雷者小額試單。")
         else:
@@ -838,7 +944,7 @@ with tab3:
         if not d3o.empty: st.dataframe(style_tw_stock_df(pin_code_name_index(d3o)), use_container_width=True)
         else: st.info("目前無多頭軌道推升標的。")
 
-# ==================== TAB 4: 長線波段與 MSCI 動態主流池 ====================
+# ==================== TAB 4: 長線波段、超跌高成長補漲池與 MSCI 動態主流池 ====================
 with tab4:
     st.markdown(f"#### 🌐 【模組四：MSCI 每季動態納入/移除名單 × 受影響族群龍頭與當日熱門股連動】（當前季度：`{msci_data['quarter']}`）")
     with st.expander("🔄 每季公告日一鍵更新：貼上最新 MSCI 季度調整公告文字，3 秒自動解析並永久儲存", expanded=False):
@@ -856,7 +962,7 @@ with tab4:
                     st.error(f"儲存失敗：{e}")
 
     if not scan_data:
-        st.info("💤 啟動 Layer 2 全台個股掃描後，即可檢視 MSCI 族群龍頭連動表、MSCI 完整指標表及長線波段表 3-A／3-B。")
+        st.info("💤 啟動 Layer 2 全台個股掃描後，即可檢視 MSCI 族群龍頭連動表、超跌高成長補漲池及長線波段表 3-A／3-B。")
         if st.button("🚀 立即啟動全台個股掃描 (Layer 2)", type="primary", key="btn_l2_tab4"):
             _run_layer2_scan()
             st.rerun()
@@ -878,6 +984,11 @@ with tab4:
         st.markdown("##### 📋 【本季 MSCI 完整納入/移除標的即時掃描表】")
         d4m = apply_2lot_budget_filter(df_msci_audit, sb_twd_cash_wan, only_2lot_t4)
         if not d4m.empty: st.dataframe(style_tw_stock_df(pin_code_name_index(d4m)), use_container_width=True)
+
+        st.markdown("#### 🔥 【表 3-C (A2)：超跌 20D ＋ 高成長未補漲反彈池（落底解鎖／豁免換強專用・上限10%）】")
+        d4o = apply_2lot_budget_filter(df_oversold, sb_twd_cash_wan, only_2lot_t4)
+        if not d4o.empty: st.dataframe(style_tw_stock_df(pin_code_name_index(d4o)), use_container_width=True)
+        else: st.info("目前盤面暫無同時符合「20日跌幅<=-20% ＋ 單月YoY>=20% ＋ 毛利率>=20%」之未補漲標的。")
 
         st.markdown("#### 🏛️ 【表 3-A：核心權值與政策防彈衣 長線多頭波段榜】")
         d4a = apply_2lot_budget_filter(df_long_bc, sb_twd_cash_wan, only_2lot_t4)
@@ -967,7 +1078,7 @@ with tab6:
 
         df_filtered = apply_2lot_budget_filter(df_filtered, sb_twd_cash_wan, only_2lot_t6)
 
-        if v_col1.button("🔬 執行【24個月首次 YoY>=20%】深度驗證", type="primary"):
+        if v_col1.button("🔬 執行【24個月首次 YoY>=20% ＋ 12M新高】深度驗證", type="primary"):
             with st.spinner(f"併發調閱 FinMind 歷史月營收 (共 {len(df_filtered)} 檔)..."):
                 st.session_state["ver_24m_map"] = verify_24m_first_breakout_batch(tuple(df_filtered["代碼"].tolist()), threshold_yoy=min_yoy)
 
@@ -976,7 +1087,7 @@ with tab6:
             if any(c in ver_map for c in df_filtered["代碼"]):
                 df_filtered = df_filtered[df_filtered["代碼"].isin([c for c, val in ver_map.items() if (isinstance(val, tuple) and val[0])])].copy()
                 df_filtered["轉機與成長型態"] = df_filtered["代碼"].map(lambda c: ver_map[c][2])
-                v_col2.success(f"✅ 已完成 24 個月破繭驗證！共 {len(df_filtered)} 檔純破繭轉機股。")
+                v_col2.success(f"✅ 已完成 24 個月破繭與 12M 新高驗證！共 {len(df_filtered)} 檔純破繭轉機股。")
 
         df_display_rev = df_filtered.drop(columns=["_tdcc_num"], errors="ignore")
         st.download_button(label=f"📥 下載當前篩選月營收與法人估值表 ({len(df_display_rev)} 家) CSV", data=df_display_rev.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"), file_name=f"tw_rev_v65_{target_latest_ym}.csv", mime="text/csv")
