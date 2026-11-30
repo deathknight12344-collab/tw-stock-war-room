@@ -1176,4 +1176,4 @@ with tab6:
 if auto_refresh:
     time.sleep(20)
     fetch_mis_realtime_core16.clear()
-    st.rerun()ㄒ
+    st.rerun()
