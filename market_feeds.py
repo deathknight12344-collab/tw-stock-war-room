@@ -188,7 +188,7 @@ def fetch_dynamic_msci_data(sig: int = 1) -> dict:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_bond_etf_nav_and_premium(codes_tuple=("00985B", "00933B", "00687B")) -> dict:
-    """v65.5 修正 (Bug 3)：市價、預估淨值(iNAV)與折溢價%嚴格取自同一時間點並以未四捨五入公式重算"""
+    """市價、預估淨值(iNAV)與折溢價%嚴格取自同一時間點並以未四捨五入公式重算"""
     target_set = set(codes_tuple)
     out = {c: {"price": None, "nav": None, "prem_pct": None, "nav_time": "", "ok": False} for c in target_set}
     try:
@@ -381,7 +381,7 @@ def fetch_yahoo_v8_realtime(ticker_symbol, decimals=2):
 
 @st.cache_data(ttl=15, show_spinner=False)
 def fetch_mis_realtime_batch(code_market_tuples):
-    """v65.5 強化：解析 tse_t00.tw 盤中即時累計成交金額 (val_yi_live) ＋ 補上鉅亨網 OTC 雙備援 (N2)"""
+    """解析 tse_t00.tw 盤中即時累計成交金額 (val_yi_live) ＋ 鉅亨網 OTC 雙備援"""
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://mis.twse.com.tw/stock/index.jsp", "Cache-Control": "no-cache"}
     rt_dict = {}
     bond_extra = [("00933B", "TWO"), ("00687B", "TWO")]
@@ -422,7 +422,6 @@ def fetch_mis_realtime_batch(code_market_tuples):
             yv8_t00["val_yi_live"] = prev_val_yi
             rt_dict["t00"] = yv8_t00
 
-    # N2：櫃買 OTC 雙備援（Yahoo ^TWOII -> 鉅亨網 TWS:OTC01:INDEX）
     if "o00" not in rt_dict or rt_dict["o00"].get("close", 0) <= 0:
         yv8_otc = fetch_yahoo_v8_realtime("%5ETWOII", decimals=2)
         if yv8_otc and yv8_otc["close"] > 0:
@@ -457,7 +456,7 @@ def fetch_mis_realtime_core16():
 
 @st.cache_data(ttl=180, show_spinner=False)
 def fetch_market_sector_indices() -> dict:
-    """v65.5 強化 (Bug 5 + N4)：BFIAMU 全市場分母 ＋ 盤中 T-1 日期防呆"""
+    """BFIAMU 全市場分母 ＋ 盤中 T-1 日期防呆"""
     headers = {"User-Agent": "Mozilla/5.0"}
     now_tw = get_tw_now()
     today_iso = now_tw.strftime("%Y-%m-%d")
@@ -535,6 +534,7 @@ def fetch_market_sector_indices() -> dict:
 
 @st.cache_data(ttl=180, show_spinner=False)
 def fetch_market_prices_fast():
+    """v65.5.2 修正：MI_INDEX 大盤統計資訊只抓『總計』列（與 FMTQIK 全市場成交金額口徑 100% 一致）"""
     headers = {"User-Agent": "Mozilla/5.0"}
     price_dict = {}
     twii_fmtqik = {"close": 0.0, "prev_close": 0.0, "chg_pct": 0.0, "date_iso": "", "val_yi": 0.0, "val_date_iso": "", "val_map": {}}
@@ -572,17 +572,21 @@ def fetch_market_prices_fast():
             for tbl in j_mi.get("tables", []):
                 t_title = str(tbl.get("title", ""))
                 if "大盤統計資訊" in t_title:
+                    tot_cand = 0.0
                     for row in tbl.get("data", []):
-                        if len(row) >= 2 and ("總計" in str(row[0]) or "1.一般股票" in str(row[0])):
-                            try:
-                                v_yi = round(float(str(row[1]).replace(",", "").strip()) / 1e8, 1)
-                                if v_yi > 500 and mi_date >= twii_fmtqik.get("val_date_iso", ""):
-                                    twii_fmtqik["val_yi"] = v_yi
-                                    twii_fmtqik["val_date_iso"] = mi_date
-                                    twii_fmtqik["val_map"][mi_date] = v_yi
-                                    break
-                            except Exception:
-                                pass
+                        if len(row) >= 2:
+                            r_lbl = str(row[0]).strip().replace(" ", "")
+                            if ("總計" in r_lbl) or ("市場總計" in r_lbl):
+                                try:
+                                    v_yi = round(float(str(row[1]).replace(",", "").strip()) / 1e8, 1)
+                                    if v_yi > tot_cand:
+                                        tot_cand = v_yi
+                                except Exception:
+                                    pass
+                    if tot_cand > 500 and mi_date >= twii_fmtqik.get("val_date_iso", ""):
+                        twii_fmtqik["val_yi"] = tot_cand
+                        twii_fmtqik["val_date_iso"] = mi_date
+                        twii_fmtqik["val_map"][mi_date] = tot_cand
                 if "漲跌證券數" in t_title:
                     u_cnt, u_lim, d_cnt, d_lim = 0, 0, 0, 0
                     for row in tbl.get("data", []):
@@ -729,7 +733,7 @@ def fetch_us_sectors_and_leaders():
     }
 
 # ==========================================
-# 3. 夜盤 4 時段路由 ＋ 特定法人 ＋ Max OI ＋ 上櫃法人 ＋ 融資 T-1
+# 3. 夜盤 4 時段路由 ＋ 特定法人 ＋ Max OI ＋ 新版上櫃法人 API ＋ 融資 T-1
 # ==========================================
 def classify_night_session_window(now_tw) -> tuple[str, str]:
     wd = now_tw.weekday()
@@ -760,7 +764,7 @@ def _fetch_taifex_top_traders_and_max_oi(now_tw, headers: dict) -> dict:
         r_lt = requests.post(
             "https://www.taifex.com.tw/cht/3/largeTraderFutDown",
             data={"queryStartDate": (now_tw - datetime.timedelta(days=10)).strftime("%Y/%m/%d"), "queryEndDate": now_tw.strftime("%Y/%m/%d")},
-            headers=headers, timeout=5, verify=False
+            headers=headers, timeout=6, verify=False
         )
         if r_lt.status_code == 200 and len(r_lt.content) > 200:
             df_lt = pd.read_csv(io.StringIO(r_lt.content.decode("cp950", errors="ignore")))
@@ -789,7 +793,7 @@ def _fetch_taifex_top_traders_and_max_oi(now_tw, headers: dict) -> dict:
         pass
 
     try:
-        r_opt = requests.get("https://openapi.taifex.com.tw/v1/DailyMarketReportOpt", headers=headers, timeout=6, verify=False)
+        r_opt = requests.get("https://openapi.taifex.com.tw/v1/DailyMarketReportOpt", headers=headers, timeout=8, verify=False)
         if r_opt.status_code == 200 and isinstance(r_opt.json(), list):
             by_cm = {}
             for row in r_opt.json():
@@ -815,6 +819,38 @@ def _fetch_taifex_top_traders_and_max_oi(now_tw, headers: dict) -> dict:
     except Exception:
         pass
     return out
+
+def _parse_tpex_3insti_rows(rows) -> dict:
+    """共用解析櫃買三大法人買賣金額彙總表（相容新版 tables[0].data 與舊版 aaData）"""
+    parsed = {"otc_fini_yi": 0.0, "otc_sitc_yi": 0.0, "otc_dealer_yi": 0.0, "otc_total_yi": 0.0, "ok": False}
+    f_exact, f_fallback = None, None
+    for row in rows or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 4:
+            continue
+        nm = str(row[0]).strip().replace(" ", "")
+        try:
+            val_yi = round(float(str(row[3]).replace(",", "").strip()) / 1e8, 2)
+        except Exception:
+            continue
+        if ("外資" in nm) and ("合計" in nm):
+            f_exact = val_yi
+        elif ("外資" in nm) and ("不含" in nm) and (f_fallback is None):
+            f_fallback = val_yi
+        elif nm == "投信" or ("投信" in nm):
+            parsed["otc_sitc_yi"] = val_yi
+        elif ("自營" in nm) and ("合計" in nm):
+            parsed["otc_dealer_yi"] = val_yi
+        elif "三大法人合計" in nm:
+            parsed["otc_total_yi"] = val_yi
+    if f_exact is not None:
+        parsed["otc_fini_yi"] = f_exact
+    elif f_fallback is not None:
+        parsed["otc_fini_yi"] = f_fallback
+    if parsed["otc_total_yi"] != 0 or parsed["otc_fini_yi"] != 0 or parsed["otc_sitc_yi"] != 0:
+        if parsed["otc_total_yi"] == 0:
+            parsed["otc_total_yi"] = round(parsed["otc_fini_yi"] + parsed["otc_sitc_yi"] + parsed["otc_dealer_yi"], 2)
+        parsed["ok"] = True
+    return parsed
 
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
@@ -913,21 +949,35 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
         res["spot_fini_consec"], res["spot_fini_consec_sum"] = consec_sp, round(consec_sum, 1)
         res["spot_fini_5d_sum"] = round(sum(x[1] for x in spot_days_full[:5]), 1)
 
-    for d_back in range(0, 4):
+    # v65.5.2 修復：串接櫃買中心新版 JSON API (www/zh-tw/insti/summary) 並保留舊版備援
+    for d_back in range(0, 5):
         chk_dt = now_tw - datetime.timedelta(days=d_back)
         if chk_dt.weekday() >= 5: continue
+        ad_d = chk_dt.strftime("%Y/%m/%d")
         roc_d = f"{chk_dt.year - 1911}/{chk_dt.month:02d}/{chk_dt.day:02d}"
+        try:
+            r_new = requests.post(
+                "https://www.tpex.org.tw/www/zh-tw/insti/summary",
+                data={"type": "Daily", "date": ad_d, "response": "json"},
+                headers=headers, timeout=4.5, verify=False
+            )
+            if r_new.status_code == 200:
+                j_new = r_new.json()
+                tbls = j_new.get("tables", [])
+                rows_new = tbls[0].get("data", []) if (tbls and isinstance(tbls[0], dict)) else j_new.get("data", [])
+                p_otc = _parse_tpex_3insti_rows(rows_new)
+                if p_otc["ok"]:
+                    res["otc_fini_yi"], res["otc_sitc_yi"], res["otc_dealer_yi"], res["otc_total_yi"] = p_otc["otc_fini_yi"], p_otc["otc_sitc_yi"], p_otc["otc_dealer_yi"], p_otc["otc_total_yi"]
+                    res["otc_spot_valid"] = True
+                    break
+        except Exception:
+            pass
         try:
             r_otc = requests.get(f"https://www.tpex.org.tw/web/stock/3insti/3insti_summary/3itrdsum_result.php?l=zh-tw&t=D&d={roc_d}&o=json", headers=headers, timeout=4, verify=False)
             if r_otc.status_code == 200 and r_otc.json().get("aaData"):
-                for row in r_otc.json()["aaData"]:
-                    nm = str(row[0]).strip()
-                    val_yi = round(float(str(row[3]).replace(",", "").strip()) / 1e8, 2)
-                    if "外資" in nm and "合計" in nm: res["otc_fini_yi"] = val_yi
-                    elif "投信" in nm: res["otc_sitc_yi"] = val_yi
-                    elif "自營" in nm and "合計" in nm: res["otc_dealer_yi"] = val_yi
-                    elif "三大法人合計" in nm: res["otc_total_yi"] = val_yi
-                if res["otc_total_yi"] != 0 or res["otc_fini_yi"] != 0:
+                p_otc = _parse_tpex_3insti_rows(r_otc.json()["aaData"])
+                if p_otc["ok"]:
+                    res["otc_fini_yi"], res["otc_sitc_yi"], res["otc_dealer_yi"], res["otc_total_yi"] = p_otc["otc_fini_yi"], p_otc["otc_sitc_yi"], p_otc["otc_dealer_yi"], p_otc["otc_total_yi"]
                     res["otc_spot_valid"] = True
                     break
         except Exception:
