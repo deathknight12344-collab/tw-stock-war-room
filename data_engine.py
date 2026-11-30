@@ -66,8 +66,13 @@ def _is_tw_electronics(code: str, name: str, sec_str: str = "") -> bool:
 # ==========================================
 # 1. 技術指標、四軌落底、線性維持率校準與全浮動三情境預測引擎
 # ==========================================
-def detect_4track_bottom_signals(o_arr, h_arr, l_arr, c_arr, v_arr, limit_up_cnt: int, adv_ratio_pct: float, vol_mult_use: float = 1.0, fmtqik_val_ratio: float = 0.0, breadth_is_stale: bool = False) -> dict:
-    """v65.5 修正 (Bug 1)：優先採用即時預估量比／官方成交額量比 (fmtqik_val_ratio)，避免盤中卡 1.00x"""
+def detect_4track_bottom_signals(
+    o_arr, h_arr, l_arr, c_arr, v_arr,
+    limit_up_cnt: int, adv_ratio_pct: float,
+    vol_mult_use: float = 1.0, fmtqik_val_ratio: float = 0.0,
+    breadth_is_stale: bool = False, val_gt_prev: bool = False
+) -> dict:
+    """v65.5.1 修正：2b 與 FTD 納入證交所官方／預估成交額大於昨日 (val_gt_prev)，解決 Yahoo 盤後未補量時漏判"""
     out = {"passed": False, "track_hit": "未觸發", "detail": "尚無底部反轉確認型態", "precursor": "", "vol_ratio": 1.0, "sh_ratio": 0.0}
     try:
         if len(c_arr) < 22: return out
@@ -78,6 +83,8 @@ def detect_4track_bottom_signals(o_arr, h_arr, l_arr, c_arr, v_arr, limit_up_cnt
         pos_v = [float(x) for x in v_arr[-21:-1] if float(x) > 0]
         vol_20ma = max(1.0, float(np.mean(pos_v))) if pos_v else 1.0
         vol_ratio = round(fmtqik_val_ratio, 2) if fmtqik_val_ratio > 0 else (round(v0 / vol_20ma, 2) if v0 > 0 else 1.0)
+        vol_expanded_vs_prev = bool(val_gt_prev or (v0 > 0 and v0 > v1))
+
         chg_1d = ((c0 - c1) / max(1.0, c1)) * 100.0
         day_rng, body = max(1.0, h0 - l0), max(10.0, abs(c0 - o0))
         sh_ratio = round(max(0.0, min(c0, o0) - l0) / body, 2)
@@ -91,14 +98,14 @@ def detect_4track_bottom_signals(o_arr, h_arr, l_arr, c_arr, v_arr, limit_up_cnt
         is_strong_red = (c0 > o0) and (chg_1d >= 2.5) and (close_pos >= 0.75)
         is_morning_star = (c2 < o2 * 0.985) and (abs(c1 - o1) <= abs(c2 - o2) * 0.45) and (c0 > o0) and (c0 >= (o2 + c2) / 2.0)
         is_gap_up_rev = (l0 > h1 * 1.002) and (c0 > o0)
-        hit_2b = (vol_ratio >= 1.20 or (v0 > 0 and v0 > v1)) and (is_bull_engulf or is_strong_red or is_morning_star or is_gap_up_rev)
+        hit_2b = (vol_ratio >= 1.20 or vol_expanded_vs_prev) and (is_bull_engulf or is_strong_red or is_morning_star or is_gap_up_rev)
         hit_2c = ((not breadth_is_stale) and (chg_1d >= 4.0) and ((limit_up_cnt >= 100) or (adv_ratio_pct >= 85.0))) or ((chg_1d >= 6.0) and (l0 >= c1 * 1.03))
 
         recent_15_lows = l_arr[-15:]
         low_idx = int(np.argmin(recent_15_lows))
         days_since_low = (len(recent_15_lows) - 1) - low_idx
         min_l15 = float(recent_15_lows[low_idx])
-        hit_ftd = (4 <= days_since_low <= 10) and (chg_1d >= 1.7) and (vol_ratio >= 1.05 or (v0 > 0 and v0 > v1))
+        hit_ftd = (4 <= days_since_low <= 10) and (chg_1d >= 1.7) and (vol_ratio >= 1.05 or vol_expanded_vs_prev)
         hit_wyckoff_st = (days_since_low >= 3) and (l0 >= min_l15 * 0.992) and (l0 <= min_l15 * 1.035) and (vol_ratio < 0.75) and (c0 > o0)
         hit_2d = hit_ftd or hit_wyckoff_st
 
@@ -111,7 +118,8 @@ def detect_4track_bottom_signals(o_arr, h_arr, l_arr, c_arr, v_arr, limit_up_cnt
         if hit_2a: hits.append(f"2a爆量神針探底(量{vol_ratio:.2f}x・下影{sh_ratio:.1f}x)")
         if hit_2b:
             lbl_2b = "多頭吞噬" if is_bull_engulf else ("晨星反轉" if is_morning_star else ("跳空反轉" if is_gap_up_rev else "帶量長紅"))
-            hits.append(f"2b{lbl_2b}(量{vol_ratio:.2f}x・漲{chg_1d:+.1f}%)")
+            v_note_2b = f"量{vol_ratio:.2f}x・較昨增" if (vol_ratio < 1.20 and vol_expanded_vs_prev) else f"量{vol_ratio:.2f}x"
+            hits.append(f"2b{lbl_2b}({v_note_2b}・漲{chg_1d:+.1f}%)")
         if hit_2d: hits.append(f"2d{'歐尼爾FTD確認日' if hit_ftd else '威科夫縮量右腳'}(低點後第{days_since_low}日)")
 
         if hits:
@@ -281,7 +289,7 @@ def compute_dynamic_market_forecast(
     return {"mode_label": mode_label, "probs": {"base": p_base, "bull": p_bull, "bear": p_bear}, "paths": {"base": path_base, "bull": path_bull, "bear": path_bear}, "events_on_axis": ev_marks, "table_rows": table_rows}
 
 # ==========================================
-# 2. Layer 1 秒開主流程（v65.5：盤中即時成交額/預估量比 ＋ 輕量版 Top 20 DNA）
+# 2. Layer 1 秒開主流程（v65.5.1：補齊 val_prev_yi 與落底軌 ② 較昨量增比對）
 # ==========================================
 @st.cache_data(ttl=600, show_spinner=False)
 def download_fleet_history():
@@ -296,7 +304,7 @@ def download_fleet_60m():
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_top20_dna_lightweight(date_sig: str = "") -> dict:
-    """v65.5 新增 (Bug 2)：按鈕 0 專屬輕量版 Top 20 DNA（30 分鐘快取，2~3 秒完成）"""
+    """按鈕 0 專屬輕量版 Top 20 DNA（30 分鐘快取，2~3 秒完成）"""
     out = {"valid": False, "med_pre20d": 0.0, "elec_pct": 0.0, "tag": "暫無足夠資料", "top5_str": "", "source": "輕量30分快取"}
     try:
         fast_p, _, _ = fetch_market_prices_fast()
@@ -378,6 +386,7 @@ def fetch_and_analyze_fleet_fast():
     val_is_stale = False
     val_yi_live = 0.0
     val_yi_est = 0.0
+    val_prev_yi = 0.0
     val_20ma_yi = 4500.0
     val_ratio_est = 0.0
     val_mode = "POST_OFFICIAL"
@@ -438,11 +447,11 @@ def fetch_and_analyze_fleet_fast():
                     else:
                         twii_date_iso, date_str, quote_src = last_k_date, f"{last_k_date} 收盤", f"📦 完整收盤 ({last_k_date})"
 
-                # v65.5 強化 (Bug 1)：盤中即時累計成交額＋預估全天量＋預估量比；13:30 後切回官方收盤
                 val_date_iso = twii_fmtqik.get("val_date_iso") or twii_fmtqik.get("date_iso", "")
                 val_is_stale = bool(val_date_iso and twii_date_iso and val_date_iso < twii_date_iso)
                 val_map = twii_fmtqik.get("val_map", {})
                 prev_vals = [v for d, v in sorted(val_map.items()) if d < twii_date_iso and v > 0]
+                val_prev_yi = round(float(prev_vals[-1]), 1) if prev_vals else 0.0
                 if prev_vals:
                     val_20ma_yi = round(float(np.mean(prev_vals[-20:])), 1)
                 elif twii_fmtqik.get("val_yi", 0.0) > 0:
@@ -467,15 +476,19 @@ def fetch_and_analyze_fleet_fast():
                         pass
 
                 fmtqik_val_ratio = 0.0
+                val_gt_prev = False
                 if used_rt_today and is_intraday_live and val_yi_live > 50.0:
                     val_yi_est = round(val_yi_live * vol_mult_now, 1)
                     val_ratio_est = round(val_yi_est / max(1.0, val_20ma_yi), 2)
                     fmtqik_val_ratio = val_ratio_est
+                    val_gt_prev = bool(val_prev_yi > 0 and val_yi_est > val_prev_yi)
                     val_mode = "INTRADAY_LIVE"
                     val_is_stale = False
                 elif (not val_is_stale) and twii_fmtqik.get("val_yi", 0.0) > 0:
-                    val_ratio_est = round(float(twii_fmtqik["val_yi"]) / max(1.0, val_20ma_yi), 2)
+                    val_today_off = float(twii_fmtqik["val_yi"])
+                    val_ratio_est = round(val_today_off / max(1.0, val_20ma_yi), 2)
                     fmtqik_val_ratio = val_ratio_est
+                    val_gt_prev = bool(val_prev_yi > 0 and val_today_off > val_prev_yi)
                     val_mode = "POST_OFFICIAL"
                 else:
                     val_mode = "STALE_T1"
@@ -517,7 +530,9 @@ def fetch_and_analyze_fleet_fast():
 
                 bottom_4track = detect_4track_bottom_signals(
                     o_tw, h_tw, l_tw, c_tw, v_tw, breadth["limit_up"], breadth["adv_ratio_pct"],
-                    vol_mult_now if used_rt_today else 1.0, fmtqik_val_ratio, breadth_is_stale=breadth.get("is_stale_intraday", False)
+                    vol_mult_now if used_rt_today else 1.0, fmtqik_val_ratio,
+                    breadth_is_stale=breadth.get("is_stale_intraday", False),
+                    val_gt_prev=val_gt_prev
                 )
 
             if "^GSPC" in data:
@@ -618,7 +633,7 @@ def fetch_and_analyze_fleet_fast():
         "k60_k": k60_k, "k60_d": k60_d, "k60_j": k60_j, "k60_j_prev": k60_j_prev, "k60_ma5": k60_ma5, "k60_ma20": k60_ma20,
         "atr_14_pts": atr_14_pts, "atr_14_pct": atr_14_pct,
         "val_yi": twii_fmtqik.get("val_yi", 0.0), "val_date_iso": val_date_iso, "val_is_stale": val_is_stale,
-        "val_yi_live": val_yi_live, "val_yi_est": val_yi_est, "val_20ma_yi": val_20ma_yi,
+        "val_yi_live": val_yi_live, "val_yi_est": val_yi_est, "val_prev_yi": val_prev_yi, "val_20ma_yi": val_20ma_yi,
         "val_ratio_est": val_ratio_est, "val_mode": val_mode, "is_intraday_live": is_intraday_live,
         "hist_dates": hist_dates, "hist_closes": hist_closes,
         "twii_30d_high": twii_30d_high, "twii_60d_high": twii_60d_high, "twii_30d_dd_pct": twii_30d_dd_pct,
