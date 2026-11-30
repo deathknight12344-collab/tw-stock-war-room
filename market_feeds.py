@@ -116,7 +116,6 @@ def fetch_twse_exdiv_soon(days_ahead: int = 5) -> dict:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_upcoming_investor_conferences(days_ahead: int = 7) -> dict:
-    """v65.4 新增 (B5)：從上市櫃重訊 OpenAPI 自動偵測未來 7 天內法說會標的"""
     conf_map = {}
     headers = {"User-Agent": "Mozilla/5.0"}
     today_d = get_tw_now().date()
@@ -137,7 +136,6 @@ def fetch_upcoming_investor_conferences(days_ahead: int = 7) -> dict:
                         continue
 
                     found_dt = None
-                    # 嘗試擷取 YYYY/MM/DD、民國 115/MM/DD 或 MM/DD
                     m_full = re.search(r"(202\d|11\d)[/\-年](\d{1,2})[/\-月](\d{1,2})", full_txt)
                     if m_full:
                         yr_v, mo_v, dy_v = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
@@ -188,10 +186,11 @@ def fetch_dynamic_msci_data(sig: int = 1) -> dict:
     data_out["disposition_map"] = fetch_twse_disposition_codes()
     return data_out
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def fetch_bond_etf_nav_and_premium(codes_tuple=("00985B", "00933B", "00687B")) -> dict:
+    """v65.5 修正 (Bug 3)：市價、預估淨值(iNAV)與折溢價%嚴格取自同一時間點並以未四捨五入公式重算"""
     target_set = set(codes_tuple)
-    out = {c: {"price": None, "nav": None, "prem_pct": None, "ok": False} for c in target_set}
+    out = {c: {"price": None, "nav": None, "prem_pct": None, "nav_time": "", "ok": False} for c in target_set}
     try:
         r = requests.get(
             f"https://mis.twse.com.tw/stock/data/all_etf.txt?_={int(time.time() * 1000)}",
@@ -205,12 +204,20 @@ def fetch_bond_etf_nav_and_premium(codes_tuple=("00985B", "00933B", "00687B")) -
                     c = str(item.get("a", "")).strip()
                     if c in target_set:
                         try:
-                            p_v = float(str(item.get("e", "0")).replace(",", "").strip() or 0)
-                            nav_v = float(str(item.get("f", "0")).replace(",", "").strip() or 0)
-                            prem_s = str(item.get("g", "")).replace(",", "").replace("%", "").strip()
-                            if nav_v > 0:
-                                prem_v = float(prem_s) if prem_s not in ["", "-", "--"] else round(((p_v - nav_v) / nav_v) * 100.0, 2)
-                                out[c] = {"price": round(p_v, 2) if p_v > 0 else None, "nav": round(nav_v, 2), "prem_pct": round(prem_v, 2), "ok": True}
+                            p_raw = float(str(item.get("e", "0")).replace(",", "").strip() or 0)
+                            nav_raw = float(str(item.get("f", "0")).replace(",", "").strip() or 0)
+                            t_str = str(item.get("j", "") or item.get("i", "")).strip()
+                            if len(t_str) >= 5 and ":" in t_str:
+                                t_str = t_str[:5]
+                            if p_raw > 0 and nav_raw > 0:
+                                prem_exact = ((p_raw - nav_raw) / nav_raw) * 100.0
+                                out[c] = {
+                                    "price": round(p_raw, 2),
+                                    "nav": round(nav_raw, 2),
+                                    "prem_pct": round(prem_exact, 2),
+                                    "nav_time": t_str,
+                                    "ok": True
+                                }
                         except Exception:
                             pass
     except Exception:
@@ -306,7 +313,7 @@ def fetch_daily_breaking_news_and_mops(limit: int = 24) -> list[dict]:
     return items[:limit]
 
 # ==========================================
-# 2. 即時報價、類股結構（含 B1 類股成交值比重）、廣度與美股（含 ES/NQ/ZN=F）
+# 2. 即時報價（含大盤即時成交額＋OTC 雙備援）、類股結構（含 T-1 標記）、廣度與美股
 # ==========================================
 def parse_mis_price(item, is_index=False):
     def to_f(val):
@@ -365,7 +372,7 @@ def fetch_yahoo_v8_realtime(ticker_symbol, decimals=2):
                         "prev_close": round(y_prev, decimals),
                         "chg_pct": round(((p_now - y_prev) / y_prev) * 100, 2) if y_prev > 0 else 0.0,
                         "mkt_state": mkt_state, "ext_chg_pct": ext_chg_pct, "ext_label": ext_label,
-                        "vol_lots": 0, "time": dt_obj.strftime("%H:%M:%S"),
+                        "vol_lots": 0, "val_yi_live": 0.0, "time": dt_obj.strftime("%H:%M:%S"),
                         "date": dt_obj.strftime("%Y%m%d"), "date_iso": dt_obj.strftime("%Y-%m-%d"), "ts": mkt_time
                     }
     except Exception:
@@ -374,6 +381,7 @@ def fetch_yahoo_v8_realtime(ticker_symbol, decimals=2):
 
 @st.cache_data(ttl=15, show_spinner=False)
 def fetch_mis_realtime_batch(code_market_tuples):
+    """v65.5 強化：解析 tse_t00.tw 盤中即時累計成交金額 (val_yi_live) ＋ 補上鉅亨網 OTC 雙備援 (N2)"""
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://mis.twse.com.tw/stock/index.jsp", "Cache-Control": "no-cache"}
     rt_dict = {}
     bond_extra = [("00933B", "TWO"), ("00687B", "TWO")]
@@ -391,24 +399,53 @@ def fetch_mis_realtime_batch(code_market_tuples):
                     def clean_f(k, dv):
                         try: return float(str(item.get(k, dv)).replace(",", ""))
                         except Exception: return dv
-                    y_prev, o_now, h_now, l_now, v_lots = clean_f("y", p_now), clean_f("o", p_now), clean_f("h", p_now), clean_f("l", p_now), int(clean_f("v", 0))
+                    y_prev, o_now, h_now, l_now, v_raw = clean_f("y", p_now), clean_f("o", p_now), clean_f("h", p_now), clean_f("l", p_now), clean_f("v", 0.0)
                     d_raw = str(item.get("d", "")).strip()
                     d_iso = f"{d_raw[:4]}-{d_raw[4:6]}-{d_raw[6:8]}" if len(d_raw) == 8 else ""
+                    val_yi_live = 0.0
+                    if c_code == "t00" and v_raw > 0:
+                        if v_raw > 1e9: val_yi_live = round(v_raw / 1e8, 1)
+                        elif v_raw > 1e6: val_yi_live = round(v_raw / 1e5, 1)
+                        else: val_yi_live = round(v_raw / 100.0, 1)
                     rt_dict[c_code] = {
                         "open": round(o_now, 2), "close": round(p_now, 2), "high": round(max(h_now, p_now), 2), "low": round(min(l_now, p_now), 2),
                         "prev_close": round(y_prev, 2), "chg_pct": round(((p_now - y_prev) / y_prev) * 100, 2) if y_prev > 0 else 0.0,
-                        "vol_lots": v_lots, "time": str(item.get("t", "")), "date": d_raw, "date_iso": d_iso
+                        "vol_lots": int(v_raw), "val_yi_live": val_yi_live, "time": str(item.get("t", "")), "date": d_raw, "date_iso": d_iso
                     }
         except Exception:
             continue
+
     yv8_t00 = fetch_yahoo_v8_realtime("%5ETWII", decimals=2)
     if yv8_t00 and yv8_t00["close"] > 0:
         if "t00" not in rt_dict or yv8_t00.get("date_iso", "") > rt_dict["t00"].get("date_iso", ""):
+            prev_val_yi = rt_dict.get("t00", {}).get("val_yi_live", 0.0)
+            yv8_t00["val_yi_live"] = prev_val_yi
             rt_dict["t00"] = yv8_t00
+
+    # N2：櫃買 OTC 雙備援（Yahoo ^TWOII -> 鉅亨網 TWS:OTC01:INDEX）
     if "o00" not in rt_dict or rt_dict["o00"].get("close", 0) <= 0:
         yv8_otc = fetch_yahoo_v8_realtime("%5ETWOII", decimals=2)
         if yv8_otc and yv8_otc["close"] > 0:
             rt_dict["o00"] = yv8_otc
+    if "o00" not in rt_dict or rt_dict["o00"].get("close", 0) <= 0:
+        try:
+            r_cn_otc = requests.get("https://ws.api.cnyes.com/ws/api/v1/quote/quotes/TWS:OTC01:INDEX", headers={"User-Agent": "Mozilla/5.0"}, timeout=4, verify=False)
+            if r_cn_otc.status_code == 200:
+                for it in r_cn_otc.json().get("data", []):
+                    p_o = float(it.get("6", 0) or 0)
+                    pct_o = float(it.get("56", 0) or 0)
+                    prev_o = float(it.get("21", p_o) or p_o)
+                    if p_o > 50:
+                        rt_dict["o00"] = {
+                            "open": p_o, "close": round(p_o, 2), "high": p_o, "low": p_o,
+                            "prev_close": round(prev_o, 2), "chg_pct": round(pct_o, 2),
+                            "vol_lots": 0, "val_yi_live": 0.0, "time": get_tw_now().strftime("%H:%M:%S"),
+                            "date": get_tw_now().strftime("%Y%m%d"), "date_iso": get_tw_now().strftime("%Y-%m-%d")
+                        }
+                        break
+        except Exception:
+            pass
+
     fx_v8 = fetch_yahoo_v8_realtime("TWD=X", decimals=3)
     if fx_v8 and fx_v8["close"] > 10.0:
         rt_dict["USDTWD"] = fx_v8
@@ -420,12 +457,16 @@ def fetch_mis_realtime_core16():
 
 @st.cache_data(ttl=180, show_spinner=False)
 def fetch_market_sector_indices() -> dict:
-    """v65.4 強化 (B1)：同步抓取各類股漲跌幅 (MI_INDEX) 與成交值佔比 (BFIAMU)"""
+    """v65.5 強化 (Bug 5 + N4)：BFIAMU 全市場分母 ＋ 盤中 T-1 日期防呆"""
     headers = {"User-Agent": "Mozilla/5.0"}
+    now_tw = get_tw_now()
+    today_iso = now_tw.strftime("%Y-%m-%d")
+    is_intraday = (now_tw.weekday() < 5) and (540 <= (now_tw.hour * 60 + now_tw.minute) < 815)
+
     out = {
         "elec_chg": None, "semi_chg": None, "fin_chg": None, "non_ef_chg": None,
         "elec_val_pct": None, "semi_val_pct": None, "fin_val_pct": None, "non_ef_val_pct": None,
-        "date_iso": ""
+        "date_iso": "", "bfiamu_date_iso": "", "is_t1_intraday": False
     }
     try:
         r = requests.get("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?type=IND&response=json", headers=headers, timeout=5, verify=False)
@@ -451,13 +492,14 @@ def fetch_market_sector_indices() -> dict:
     except Exception:
         pass
 
-    # B1：證交所 BFIAMU 各類股成交金額比重（電子＋金融＋非金電 = 100% 大盤）
     try:
         r_bf = requests.get("https://www.twse.com.tw/rwd/zh/afterTrading/BFIAMU?response=json", headers=headers, timeout=5, verify=False)
         if r_bf.status_code == 200:
             j_bf = r_bf.json()
+            out["bfiamu_date_iso"] = parse_roc_or_iso_date(j_bf.get("date", "")) or out["date_iso"]
             rows_bf = j_bf.get("data", []) or next((tb.get("data", []) for tb in j_bf.get("tables", []) if len(tb.get("data", [])) > 10), [])
-            e_v = s_v = f_v = n_v = 0.0
+            e_v = s_v = f_v = other_v = tot_explicit = 0.0
+            tech_sub_kws = ("半導體", "電腦及週邊", "光電", "通信網路", "電子零組件", "電子通路", "資訊服務", "其他電子")
             for row in rows_bf:
                 if len(row) < 3: continue
                 nm = str(row[0]).strip().replace(" ", "")
@@ -466,18 +508,29 @@ def fetch_market_sector_indices() -> dict:
                 except Exception:
                     continue
                 if amt <= 0: continue
-                if nm in ["電子類指數", "電子工業類指數"]: e_v = amt
-                elif nm in ["半導體類指數", "半導體業類指數"]: s_v = amt
-                elif nm in ["金融保險類指數", "金融保險業類指數"]: f_v = amt
-                elif ("未含金融電子" in nm) or ("非金電" in nm): n_v = amt
-            tot_v = e_v + f_v + n_v
+                if ("總計" in nm) or ("合計" in nm):
+                    tot_explicit = amt
+                elif nm in ["電子類指數", "電子工業類指數"]:
+                    e_v = amt
+                elif nm in ["金融保險類指數", "金融保險業類指數"]:
+                    f_v = amt
+                else:
+                    if nm in ["半導體類指數", "半導體業類指數"]:
+                        s_v = amt
+                    if (not any(k in nm for k in tech_sub_kws)) and ("未含" not in nm):
+                        other_v += amt
+            tot_v = tot_explicit if tot_explicit > e_v else (e_v + f_v + other_v)
             if tot_v > 0 and e_v > 0:
                 out["elec_val_pct"] = round((e_v / tot_v) * 100.0, 1)
                 if s_v > 0: out["semi_val_pct"] = round((s_v / tot_v) * 100.0, 1)
                 if f_v > 0: out["fin_val_pct"] = round((f_v / tot_v) * 100.0, 1)
-                if n_v > 0: out["non_ef_val_pct"] = round((n_v / tot_v) * 100.0, 1)
+                non_ef_v = max(0.0, tot_v - e_v - f_v)
+                if non_ef_v > 0: out["non_ef_val_pct"] = round((non_ef_v / tot_v) * 100.0, 1)
     except Exception:
         pass
+
+    ref_d = out["bfiamu_date_iso"] or out["date_iso"]
+    out["is_t1_intraday"] = bool(is_intraday and ref_d and ref_d < today_iso)
     return out
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -1132,4 +1185,4 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
                 res["margin_src"] = f"FinMind信用曲線({m_date}{t1_tag})"
     except Exception:
         pass
-    return res
+    return resㄒ
