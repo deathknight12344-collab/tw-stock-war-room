@@ -412,7 +412,7 @@ def get_dynamic_rolling_events(horizon_days: int = 90):
 
     for ev in OFFICIAL_ANCHOR_EVENTS:
         ev_d = datetime.datetime.strptime(ev["date"], "%Y-%m-%d").date()
-        for ov_cat in ev.get("overrides", [ev["cat"]]):
+        for ov_cat in ev.get("overrides", [ev.get("cat", "OTHER")]):
             covered_ym_cats.add((ev_d.year, ev_d.month, ov_cat))
         all_events.append(dict(ev))
 
