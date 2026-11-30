@@ -1185,4 +1185,4 @@ def fetch_auto_derivatives_and_margin_v63(twii_now: float, twii_date_iso: str):
                 res["margin_src"] = f"FinMind信用曲線({m_date}{t1_tag})"
     except Exception:
         pass
-    return resㄒ
+    return res
