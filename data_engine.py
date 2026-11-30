@@ -56,10 +56,18 @@ def build_3rates_and_mkt_tags(code: str, mkt_code: str, sector: str, fin_info: d
             m_flag = " ✅高毛利(≧20%)"
     return mkt_lbl, f"{rates_str}{m_flag}", m_flag.strip()
 
+def _is_tw_electronics(code: str, name: str, sec_str: str = "") -> bool:
+    txt = f"{sec_str} {name}"
+    if any(k in txt for k in ["電子", "半導體", "電腦", "光電", "通信", "零組件", "AI", "散熱", "PCB", "CCL", "封測", "晶", "矽", "微", "科", "訊", "通", "光", "電", "技", "芯"]):
+        if not any(ex in txt for ex in ["重電", "機電", "電力", "電纜", "中華電", "台灣大", "遠傳"]):
+            return True
+    return code[:2] in {"23", "24", "30", "31", "32", "33", "34", "35", "36", "37", "49", "52", "53", "54", "61", "62", "64", "65", "66", "67", "68", "80", "81", "82"}
+
 # ==========================================
 # 1. 技術指標、四軌落底、線性維持率校準與全浮動三情境預測引擎
 # ==========================================
 def detect_4track_bottom_signals(o_arr, h_arr, l_arr, c_arr, v_arr, limit_up_cnt: int, adv_ratio_pct: float, vol_mult_use: float = 1.0, fmtqik_val_ratio: float = 0.0, breadth_is_stale: bool = False) -> dict:
+    """v65.5 修正 (Bug 1)：優先採用即時預估量比／官方成交額量比 (fmtqik_val_ratio)，避免盤中卡 1.00x"""
     out = {"passed": False, "track_hit": "未觸發", "detail": "尚無底部反轉確認型態", "precursor": "", "vol_ratio": 1.0, "sh_ratio": 0.0}
     try:
         if len(c_arr) < 22: return out
@@ -69,7 +77,7 @@ def detect_4track_bottom_signals(o_arr, h_arr, l_arr, c_arr, v_arr, limit_up_cnt
         v0, v1 = float(v_arr[-1]) * vol_mult_use, max(1.0, float(v_arr[-2]))
         pos_v = [float(x) for x in v_arr[-21:-1] if float(x) > 0]
         vol_20ma = max(1.0, float(np.mean(pos_v))) if pos_v else 1.0
-        vol_ratio = round(v0 / vol_20ma, 2) if v0 > 0 else (round(fmtqik_val_ratio, 2) if fmtqik_val_ratio > 0 else 1.0)
+        vol_ratio = round(fmtqik_val_ratio, 2) if fmtqik_val_ratio > 0 else (round(v0 / vol_20ma, 2) if v0 > 0 else 1.0)
         chg_1d = ((c0 - c1) / max(1.0, c1)) * 100.0
         day_rng, body = max(1.0, h0 - l0), max(10.0, abs(c0 - o0))
         sh_ratio = round(max(0.0, min(c0, o0) - l0) / body, 2)
@@ -90,7 +98,7 @@ def detect_4track_bottom_signals(o_arr, h_arr, l_arr, c_arr, v_arr, limit_up_cnt
         low_idx = int(np.argmin(recent_15_lows))
         days_since_low = (len(recent_15_lows) - 1) - low_idx
         min_l15 = float(recent_15_lows[low_idx])
-        hit_ftd = (4 <= days_since_low <= 10) and (chg_1d >= 1.7) and (v0 > 0 and v0 > v1)
+        hit_ftd = (4 <= days_since_low <= 10) and (chg_1d >= 1.7) and (vol_ratio >= 1.05 or (v0 > 0 and v0 > v1))
         hit_wyckoff_st = (days_since_low >= 3) and (l0 >= min_l15 * 0.992) and (l0 <= min_l15 * 1.035) and (vol_ratio < 0.75) and (c0 > o0)
         hit_2d = hit_ftd or hit_wyckoff_st
 
@@ -273,7 +281,7 @@ def compute_dynamic_market_forecast(
     return {"mode_label": mode_label, "probs": {"base": p_base, "bull": p_bull, "bear": p_bear}, "paths": {"base": path_base, "bull": path_bull, "bear": path_bear}, "events_on_axis": ev_marks, "table_rows": table_rows}
 
 # ==========================================
-# 2. Layer 1 秒開主流程（v65.4：接軌 B1 類股成交值比重）
+# 2. Layer 1 秒開主流程（v65.5：盤中即時成交額/預估量比 ＋ 輕量版 Top 20 DNA）
 # ==========================================
 @st.cache_data(ttl=600, show_spinner=False)
 def download_fleet_history():
@@ -286,6 +294,59 @@ def download_fleet_60m():
     try: return yf.download(["^TWII"], period="1mo", interval="60m", progress=False, group_by="ticker", auto_adjust=False)
     except Exception: return pd.DataFrame()
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_top20_dna_lightweight(date_sig: str = "") -> dict:
+    """v65.5 新增 (Bug 2)：按鈕 0 專屬輕量版 Top 20 DNA（30 分鐘快取，2~3 秒完成）"""
+    out = {"valid": False, "med_pre20d": 0.0, "elec_pct": 0.0, "tag": "暫無足夠資料", "top5_str": "", "source": "輕量30分快取"}
+    try:
+        fast_p, _, _ = fetch_market_prices_fast()
+        if not fast_p:
+            return out
+        liquid = [
+            (c, i) for c, i in fast_p.items()
+            if len(c) == 4 and c.isdigit() and (c not in CONSTRUCTION_BLACKLIST)
+            and float(i.get("close", 0) or 0) >= 15.0 and int(i.get("vol_lots", 0) or 0) >= 500
+        ]
+        by_chg = sorted(liquid, key=lambda x: float(x[1].get("chg_pct", 0) or 0), reverse=True)[:28]
+        by_val = sorted(liquid, key=lambda x: float(x[1].get("close", 0) or 0) * int(x[1].get("vol_lots", 0) or 0), reverse=True)[:22]
+        cand_map = {}
+        for c, i in by_chg + by_val:
+            cand_map[c] = (i.get("name", c), i.get("market", "TW"), CORE_WATCHLIST.get(c, ("", "", ""))[1])
+        if not cand_map:
+            return out
+
+        yf_map = {f"{c}.{'TW' if m == 'TW' else 'TWO'}": c for c, (_, m, _) in cand_map.items()}
+        raw = yf.download(list(yf_map.keys()), period="2mo", interval="1d", progress=False, group_by="ticker", auto_adjust=False)
+        recs = []
+        for yf_tkr, c in yf_map.items():
+            try:
+                df_s = raw[yf_tkr] if (not raw.empty and yf_tkr in raw) else pd.DataFrame()
+                if df_s.empty: continue
+                closes = df_s["Close"].dropna().values.astype(float)
+                if len(closes) < 8: continue
+                chg_5d = round(((closes[-1] - closes[-6]) / max(0.01, closes[-6])) * 100.0, 2)
+                if len(closes) >= 26:
+                    pre5_20d = round(((closes[-6] - closes[-26]) / max(0.01, closes[-26])) * 100.0, 1)
+                else:
+                    pre5_20d = round(((closes[-6] - closes[0]) / max(0.01, closes[0])) * 100.0, 1)
+                nm, _, sec_s = cand_map[c]
+                recs.append({"code": c, "name": nm, "chg_5d": chg_5d, "pre5_20d": pre5_20d, "is_elec": _is_tw_electronics(c, nm, sec_s)})
+            except Exception:
+                continue
+
+        if len(recs) >= 10:
+            t20 = sorted(recs, key=lambda x: x["chg_5d"], reverse=True)[:20]
+            med_pre = round(float(np.median([x["pre5_20d"] for x in t20])), 1)
+            elec_p = round((sum(1 for x in t20 if x["is_elec"]) / len(t20)) * 100.0, 0)
+            if med_pre <= -20.0: dna_tag = f"🔥超跌反彈盤（前20強起漲前20D中位數 {med_pre:+.1f}%・電子佔{elec_p:.0f}%）"
+            elif med_pre >= 5.0: dna_tag = f"🚀順勢創高盤（前20強起漲前20D中位數 {med_pre:+.1f}%・電子佔{elec_p:.0f}%）"
+            else: dna_tag = f"⚖️震盪輪動盤（前20強起漲前20D中位數 {med_pre:+.1f}%・電子佔{elec_p:.0f}%）"
+            top5_s = "、".join([f"{x['name']}({x['code']})5日{x['chg_5d']:+.1f}%" for x in t20[:5]])
+            out = {"valid": True, "med_pre20d": med_pre, "elec_pct": elec_p, "tag": dna_tag, "top5_str": top5_s, "source": "輕量30分快取"}
+    except Exception:
+        pass
+    return out
+
 def fetch_and_analyze_fleet_fast():
     rt_quotes = fetch_mis_realtime_core16()
     fast_prices, twii_fmtqik, breadth_cached = fetch_market_prices_fast()
@@ -295,7 +356,9 @@ def fetch_and_analyze_fleet_fast():
     data, data_60m = download_fleet_history(), download_fleet_60m()
     now_tw = get_tw_now()
     today_str = now_tw.strftime("%Y-%m-%d")
-    is_open_today = (now_tw.weekday() < 5) and ((now_tw.hour * 60 + now_tw.minute) >= 540)
+    t_min_now = now_tw.hour * 60 + now_tw.minute
+    is_open_today = (now_tw.weekday() < 5) and (t_min_now >= 540)
+    is_intraday_live = (now_tw.weekday() < 5) and (540 <= t_min_now < 815)
     vol_mult_now, vol_note = get_volume_multiplier()
 
     core_rt_up = sum(1 for c, _ in CORE_PORTFOLIO_16 if c in rt_quotes and rt_quotes[c].get("chg_pct", 0.0) > 0.0)
@@ -313,6 +376,11 @@ def fetch_and_analyze_fleet_fast():
     twii_date_iso = twii_fmtqik.get("date_iso") or today_str
     val_date_iso = twii_fmtqik.get("val_date_iso") or twii_fmtqik.get("date_iso", "")
     val_is_stale = False
+    val_yi_live = 0.0
+    val_yi_est = 0.0
+    val_20ma_yi = 4500.0
+    val_ratio_est = 0.0
+    val_mode = "POST_OFFICIAL"
     date_str, quote_src = twii_date_iso, "TWSE FMTQIK / Yahoo"
     fx_now, fx_prev, fx_chg_ntd, fx_ma5, fx_ma20 = 32.85, 32.85, 0.0, 32.84, 32.65
     sp500_below_ma200, sox_dd_pct, sox_ma240 = True, 35.0, 10200.0
@@ -324,13 +392,13 @@ def fetch_and_analyze_fleet_fast():
     bottom_4track = {"passed": False, "track_hit": "未觸發", "detail": "待計算", "precursor": "", "vol_ratio": 1.0, "sh_ratio": 0.0}
 
     etf_metrics = {
-        "00400A": {"p": 11.05, "ma10": 11.50, "ma20": 12.10, "exit_t1": 11.35, "exit_t2": 12.05, "div_latest": 0.06, "div_ttm": 0.60},
-        "00985B": {"p": 10.45, "ma20": 10.35, "div_latest": 0.053, "div_ttm": 0.596},
-        "00933B": {"p": 15.85, "ma20": 15.95, "div_latest": 0.082, "div_ttm": 0.96},
-        "00687B": {"p": 28.10, "ma20": 28.40, "div_latest": 0.36, "div_ttm": 1.44},
-        "00713": {"p": 61.40, "ma20": 59.50, "div_latest": 1.25, "div_ttm": 3.81},
-        "00631L": {"p": 29.00, "ma5": 28.00, "ma20": 31.50},
-        "3711": {"p": 511.0, "ma5": 493.6, "ma20": 510.0},
+        "00400A": {"p": 11.05, "ma10": 11.50, "ma20": 12.10, "exit_t1": 11.35, "exit_t2": 12.05, "div_latest": 0.06, "div_ttm": 0.60, "is_live": False},
+        "00985B": {"p": 10.45, "ma20": 10.35, "div_latest": 0.053, "div_ttm": 0.596, "is_live": False},
+        "00933B": {"p": 15.85, "ma20": 15.95, "div_latest": 0.082, "div_ttm": 0.96, "is_live": False},
+        "00687B": {"p": 28.10, "ma20": 28.40, "div_latest": 0.36, "div_ttm": 1.44, "is_live": False},
+        "00713": {"p": 61.40, "ma20": 59.50, "div_latest": 1.25, "div_ttm": 3.81, "is_live": False},
+        "00631L": {"p": 29.00, "ma5": 28.00, "ma20": 31.50, "is_live": False},
+        "3711": {"p": 511.0, "ma5": 493.6, "ma20": 510.0, "is_live": False},
         "AVGO": {"p": 313.55}, "NVDA": {"p": 165.06}, "SGOV": {"p": 100.64}
     }
 
@@ -370,14 +438,47 @@ def fetch_and_analyze_fleet_fast():
                     else:
                         twii_date_iso, date_str, quote_src = last_k_date, f"{last_k_date} 收盤", f"📦 完整收盤 ({last_k_date})"
 
+                # v65.5 強化 (Bug 1)：盤中即時累計成交額＋預估全天量＋預估量比；13:30 後切回官方收盤
                 val_date_iso = twii_fmtqik.get("val_date_iso") or twii_fmtqik.get("date_iso", "")
                 val_is_stale = bool(val_date_iso and twii_date_iso and val_date_iso < twii_date_iso)
-                fmtqik_val_ratio = 0.0
                 val_map = twii_fmtqik.get("val_map", {})
-                if (not val_is_stale) and val_map and (twii_date_iso in val_map):
-                    prev_vals = [v for d, v in sorted(val_map.items()) if d < twii_date_iso and v > 0]
-                    if len(prev_vals) >= 3:
-                        fmtqik_val_ratio = round(val_map[twii_date_iso] / max(1.0, float(np.mean(prev_vals[-20:]))), 2)
+                prev_vals = [v for d, v in sorted(val_map.items()) if d < twii_date_iso and v > 0]
+                if prev_vals:
+                    val_20ma_yi = round(float(np.mean(prev_vals[-20:])), 1)
+                elif twii_fmtqik.get("val_yi", 0.0) > 0:
+                    val_20ma_yi = round(float(twii_fmtqik["val_yi"]), 1)
+
+                val_yi_live = float(rt_t00.get("val_yi_live", 0.0) or 0.0) if (used_rt_today and is_intraday_live) else 0.0
+                if used_rt_today and is_intraday_live and val_yi_live <= 50.0:
+                    try:
+                        r_cn_v = requests.get("https://ws.api.cnyes.com/ws/api/v1/quote/quotes/TWS:TSE01:INDEX", headers={"User-Agent": "Mozilla/5.0"}, timeout=3.5, verify=False)
+                        if r_cn_v.status_code == 200:
+                            for it_v in r_cn_v.json().get("data", []):
+                                for fk in ["800001", "200009"]:
+                                    raw_v = float(it_v.get(fk, 0) or 0)
+                                    if raw_v > 0:
+                                        cand_yi = round(raw_v / 1e8, 1) if raw_v > 1e9 else (round(raw_v / 1e5, 1) if raw_v > 1e6 else round(raw_v / 100.0, 1))
+                                        if 50.0 <= cand_yi <= 25000.0:
+                                            val_yi_live = cand_yi
+                                            break
+                                if val_yi_live > 50.0:
+                                    break
+                    except Exception:
+                        pass
+
+                fmtqik_val_ratio = 0.0
+                if used_rt_today and is_intraday_live and val_yi_live > 50.0:
+                    val_yi_est = round(val_yi_live * vol_mult_now, 1)
+                    val_ratio_est = round(val_yi_est / max(1.0, val_20ma_yi), 2)
+                    fmtqik_val_ratio = val_ratio_est
+                    val_mode = "INTRADAY_LIVE"
+                    val_is_stale = False
+                elif (not val_is_stale) and twii_fmtqik.get("val_yi", 0.0) > 0:
+                    val_ratio_est = round(float(twii_fmtqik["val_yi"]) / max(1.0, val_20ma_yi), 2)
+                    fmtqik_val_ratio = val_ratio_est
+                    val_mode = "POST_OFFICIAL"
+                else:
+                    val_mode = "STALE_T1"
 
                 twii_open, twii_now, twii_high, twii_low = round(float(o_tw[-1]), 1), round(float(c_tw[-1]), 1), round(float(h_tw[-1]), 1), round(float(l_tw[-1]), 1)
                 twii_prev_c = round(float(c_tw[-2]), 1) if len(c_tw) > 1 else twii_now
@@ -445,9 +546,14 @@ def fetch_and_analyze_fleet_fast():
                     df_e = data[sym_e].dropna(subset=["Close", "High", "Low"])
                     if len(df_e) >= 5:
                         c_e = df_e["Close"].values.astype(float)
-                        rt_e = rt_quotes.get(code_e, {}).get("close", 0.0) if is_open_today else 0.0
-                        if rt_e and rt_e > 0: c_e[-1] = float(rt_e)
-                        elif code_e in fast_prices and fast_prices[code_e].get("close", 0) > 0: c_e[-1] = float(fast_prices[code_e]["close"])
+                        rt_info_e = rt_quotes.get(code_e, {})
+                        rt_e = rt_info_e.get("close", 0.0) if is_open_today else 0.0
+                        if rt_e and rt_e > 0:
+                            c_e[-1] = float(rt_e)
+                            if rt_info_e.get("date_iso") == today_str:
+                                etf_metrics[code_e]["is_live"] = True
+                        elif code_e in fast_prices and fast_prices[code_e].get("close", 0) > 0:
+                            c_e[-1] = float(fast_prices[code_e]["close"])
                         p_e = round(float(c_e[-1]), 2)
                         etf_metrics[code_e]["p"] = p_e
                         if code_e == "00400A" and len(c_e) >= 20:
@@ -489,7 +595,8 @@ def fetch_and_analyze_fleet_fast():
         "fin_chg": sec_ind.get("fin_chg"), "non_ef_chg": sec_ind.get("non_ef_chg"),
         "elec_val_pct": sec_ind.get("elec_val_pct"), "semi_val_pct": sec_ind.get("semi_val_pct"),
         "fin_val_pct": sec_ind.get("fin_val_pct"), "non_ef_val_pct": sec_ind.get("non_ef_val_pct"),
-        "date_iso": sec_ind.get("date_iso", ""), "tag": sec_tag
+        "date_iso": sec_ind.get("date_iso", ""), "bfiamu_date_iso": sec_ind.get("bfiamu_date_iso", ""),
+        "is_t1_intraday": bool(sec_ind.get("is_t1_intraday", False)), "tag": sec_tag
     }
 
     deriv = fetch_auto_derivatives_and_margin_v63(twii_now, twii_date_iso)
@@ -511,6 +618,8 @@ def fetch_and_analyze_fleet_fast():
         "k60_k": k60_k, "k60_d": k60_d, "k60_j": k60_j, "k60_j_prev": k60_j_prev, "k60_ma5": k60_ma5, "k60_ma20": k60_ma20,
         "atr_14_pts": atr_14_pts, "atr_14_pct": atr_14_pct,
         "val_yi": twii_fmtqik.get("val_yi", 0.0), "val_date_iso": val_date_iso, "val_is_stale": val_is_stale,
+        "val_yi_live": val_yi_live, "val_yi_est": val_yi_est, "val_20ma_yi": val_20ma_yi,
+        "val_ratio_est": val_ratio_est, "val_mode": val_mode, "is_intraday_live": is_intraday_live,
         "hist_dates": hist_dates, "hist_closes": hist_closes,
         "twii_30d_high": twii_30d_high, "twii_60d_high": twii_60d_high, "twii_30d_dd_pct": twii_30d_dd_pct,
         "twii_consec_above_ma10": twii_consec_above_ma10,
@@ -521,7 +630,7 @@ def fetch_and_analyze_fleet_fast():
     }
 
 # ==========================================
-# 3. 真實當沖率、個股資券借、投信5日/連買賣(A3)、三率與按需個股掃描
+# 3. 真實當沖率、個股資券借、投信5日/連買賣、三率與按需個股掃描
 # ==========================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_active_cb_codes():
@@ -607,7 +716,6 @@ def fetch_twse_sbl_map() -> tuple[dict, str]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_sitc_5d_and_consec_batch(codes_tuple: tuple) -> dict:
-    """v65.4 新增 (A3)：按需精算決選股之投信近 5 日累計張數與連買／連賣天數"""
     start_d = (get_tw_now() - datetime.timedelta(days=40)).strftime("%Y-%m-%d")
     out = {}
 
@@ -1050,6 +1158,7 @@ def fetch_ondemand_stocks_detail(codes_tuple: tuple, twii_20d_ret: float, macro_
                 "DMI方向雙檢": dmi_str, "日J值": sj, "20MA扣抵": deduct_20ma_str, "BIAS10": b10_s, "BIAS20": b20_s,
                 "5MA量比": vol_ratio, "上影線%": up_sh_p, "收盤位階": cp_s, "當沖率": p_meta.get("day_trade_str", "N/A"),
                 "OBV趨勢": obv_t, "RS20D%": rs20_s, "PR強弱/毛利": "按需免排", "大戶400/千張": tdcc_s, "ATR%波動尺": atr_s,
+                "_atr_num": float(atr_pct) if pd.notna(atr_pct) else np.nan,
                 "法人動向": format_inst_chip_tag(fl, sl), "_inst_sum": inst_sum_str, "_inst_date": i_dt,
                 "預估EPS(元)": est_e, "本益比(PE)": pe_d, "💎EPS合理切入價": ep_in, "🎯EPS目標價": ep_tg, "估值診斷": v_diag,
                 "昨日量比": yod_ratio, "預估量(張)": est_vol, "天花板(反壓)": ceil_p, "月線承接": ma20, "鋼鐵防線": iron_p, "極限停損": stop_p,
@@ -1204,6 +1313,7 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
             all_det[code] = {
                 **row_base, "_raw_name": name, "_mkt": mkt_code, "_cb": ("🔥含CB可轉債" if code in cb_set else "➖"),
                 "_ma5": ma5, "_ma10": ma10, "_ma20": ma20, "_ma60": ma60, "_ma120": ma120, "_ma240": ma240, "_w_ma10": w_ma10, "_m_ma5": m_ma5,
+                "_atr_num": float(atr_pct) if pd.notna(atr_pct) else np.nan,
                 "_chg_5d": chg_5d, "_chg_20d": chg_20d, "_is_reversal": is_rev,
                 "_inst_date": i_dt, "_pattern_tag": st_tag, "_inst_sum": inst_sum_str, "_risk_alert": risk_str
             }
@@ -1214,7 +1324,6 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
             if code in (GRANARY_1_CSP_COMMON | GRANARY_2_POWER_THERMAL | GRANARY_3_EDGE_MEMORY | POLICY_DEFENSE_ARMOR | OLD_GRANARY_ODM_WATCH):
                 l_gran.append({"穀倉戰略總分": max(30, min(115, 85 + g_bon + (4 if curr_p >= ma20 else -3) + (3 if (pd.notna(pdi) and pdi > mdi) else 0))), **row_base})
 
-            # A2：超跌 20D + 高成長未補漲反彈池
             if (chg_20d <= -20.0) and (chg_5d < 12.0) and (yoy_v is not None and yoy_v >= 20.0) and (pd.notna(gm_num) and gm_num >= 20.0) and ("疑似墊料" not in g_tag):
                 l_over.append({"20日跌幅%": chg_20d, "近5日%": chg_5d, "補漲潛力": f"🔥超跌{chg_20d:.1f}%＋YoY+{yoy_v:.0f}%＋毛利{gm_num:.0f}%", **row_base})
 
@@ -1242,7 +1351,6 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
                     l_turn.append({"波段總分": max(40, min(115, 82 + g_bon - (10 if is_bear_acc else 0))), "類型與轉機標註": dtg, **row_base})
         except Exception: continue
 
-    # B2：計算全掃描池 RS20D 與毛利率百分位排名 (PR 0~99)
     rs_pr = pd.Series(rs_num_map).rank(pct=True).mul(99).round(0).astype(int).to_dict() if rs_num_map else {}
     gm_pr = pd.Series(gm_num_map).rank(pct=True).mul(99).round(0).astype(int).to_dict() if gm_num_map else {}
     for c_k, rec in all_det.items():
@@ -1257,8 +1365,7 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
                 r["PR強弱/毛利"] = all_det[ck]["PR強弱/毛利"]
         return rows_list
 
-    # A1：近 5 日漲幅 Top 20「反彈 DNA」統計
-    top20_dna = {"valid": False, "med_pre20d": 0.0, "elec_pct": 0.0, "tag": "待 Layer 2 掃描", "top5_str": ""}
+    top20_dna = {"valid": False, "med_pre20d": 0.0, "elec_pct": 0.0, "tag": "待 Layer 2 掃描", "top5_str": "", "source": "Layer 2 完整掃描"}
     if len(sec_recs) >= 20:
         t20 = sorted(sec_recs, key=lambda x: x.get("chg_5d", 0.0), reverse=True)[:20]
         med_pre = round(float(np.median([x.get("pre5_20d", 0.0) for x in t20])), 1)
@@ -1268,7 +1375,7 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
         elif med_pre >= 5.0: dna_tag = f"🚀順勢創高盤（前20強起漲前20D中位數 {med_pre:+.1f}%・電子佔{elec_p:.0f}%）"
         else: dna_tag = f"⚖️震盪輪動盤（前20強起漲前20D中位數 {med_pre:+.1f}%・電子佔{elec_p:.0f}%）"
         top5_s = "、".join([f"{x['name']}({x['code']})5日{x['chg_5d']:+.1f}%" for x in t20[:5]])
-        top20_dna = {"valid": True, "med_pre20d": med_pre, "elec_pct": elec_p, "tag": dna_tag, "top5_str": top5_s}
+        top20_dna = {"valid": True, "med_pre20d": med_pre, "elec_pct": elec_p, "tag": dna_tag, "top5_str": top5_s, "source": "Layer 2 完整掃描"}
 
     return {
         "df_launch": pd.DataFrame(_inject_pr(l_launch)).sort_values(by="實戰優先分", ascending=False) if l_launch else pd.DataFrame(),
@@ -1332,7 +1439,6 @@ def fetch_all_monthly_revenue_df_on_demand():
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def verify_24m_first_breakout_batch(codes_tuple, threshold_yoy=20.0):
-    """v65.4 強化 (A4)：同步標記『🏆12M營收新高』"""
     start_d, verified = (get_tw_now() - datetime.timedelta(days=1120)).strftime("%Y-%m-%d"), {}
     def _chk(code):
         try:
