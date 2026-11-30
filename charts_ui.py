@@ -6,13 +6,24 @@ from config_events import clean_html, xml_esc, map_tw_theme_cluster, get_tw_now
 from data_engine import fetch_single_stock_anti_trap
 
 # ==========================================
-# 共用工具：純文字去標籤、美股獨立上色、恐慌分數、債市四大哨兵、快訊牆與夜盤格式化
+# 共用工具：純文字去標籤、日期正規化、美股獨立上色、恐慌分數、債市四大哨兵與夜盤格式化
 # ==========================================
 def _strip_html(s: str) -> str:
     if not s:
         return ""
     txt = re.sub(r"<[^>]+>", "", str(s))
     return txt.replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&").replace("&nbsp;", " ").strip()
+
+def _norm_iso_date(d_raw: str) -> str:
+    s = str(d_raw or "").strip()
+    if not s:
+        return ""
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    return s[:10]
 
 def _fmt_us_quote_html(q: dict) -> str:
     """台股習慣獨立上色：正規盤與盤後/盤前各自紅漲綠跌"""
@@ -44,7 +55,7 @@ def _compute_retail_fear_index(sb_maint: float, pc_ratio: float, vix_now: float,
 
 def build_breaking_news_wall_html(news_items: list[dict], filter_mode: str = "all") -> str:
     if not news_items:
-        return clean_html("<div style='background:#0f172a; border:1px solid #334155; border-radius:10px; padding:14px; color:#94a3b8; font-size:14px;'>📡 目前暫無最新重磅新聞或重訊（可點上方「秒速刷新」重抓）。</div>")
+        return clean_html("<div style='background:#0f172a; border:1px solid #334155; border-radius:10px; padding:14px; color:#94a3b8; font-size:14px;'>📡 目前暫無最新重磅新聞或重訊（盤前官方重訊尚未發布屬正常，可點右側「🔄 刷新快訊」重抓）。</div>")
 
     filtered = []
     for it in news_items:
@@ -55,7 +66,7 @@ def build_breaking_news_wall_html(news_items: list[dict], filter_mode: str = "al
         filtered.append(it)
 
     if not filtered:
-        return clean_html("<div style='background:#0f172a; border:1px solid #334155; border-radius:10px; padding:14px; color:#94a3b8; font-size:14px;'>🔍 此篩選條件下今日尚無符合快訊，請切換至「🔥 全部重磅」檢視。</div>")
+        return clean_html("<div style='background:#0f172a; border:1px solid #334155; border-radius:10px; padding:14px; color:#94a3b8; font-size:14px;'>🔍 此篩選條件下今日尚無符合快訊（盤前官方重訊尚未發布屬正常），請切換至「🔥 全部重磅」檢視。</div>")
 
     rows_html = []
     for it in filtered[:18]:
@@ -90,28 +101,41 @@ def build_breaking_news_wall_html(news_items: list[dict], filter_mode: str = "al
     """)
 
 def evaluate_bond_4_sentinels(tnx_val: float, fx_now: float, etf_m: dict, bond_nav: dict, fed_cut_signal: bool = False, tnx_date_iso: str = "", zn_chg: float = None) -> dict:
-    p_985 = etf_m.get("00985B", {}).get("p", 10.45)
-    p_933 = etf_m.get("00933B", {}).get("p", 15.85)
-    p_687 = etf_m.get("00687B", {}).get("p", 28.10)
+    """v65.5 修正 (Bug 3)：
+    (a) 哨兵 D 嚴格取用 all_etf.txt 同源同步之市價/淨值/重算折溢價% 並顯示更新時間 (@HH:MM)
+    (b) 哨兵 A 將 ^TNX 美債收盤延遲標註與台股債券 ETF 盤中即時狀態徹底分離，不互相連累
+    """
     nav_985 = (bond_nav or {}).get("00985B", {})
     nav_933 = (bond_nav or {}).get("00933B", {})
     nav_687 = (bond_nav or {}).get("00687B", {})
 
+    p_985_fb = etf_m.get("00985B", {}).get("p", 10.45)
+    p_933_fb = etf_m.get("00933B", {}).get("p", 15.85)
+    p_687_fb = etf_m.get("00687B", {}).get("p", 28.10)
+
+    p_933 = nav_933["price"] if (nav_933.get("ok") and nav_933.get("price")) else p_933_fb
+    p_687 = nav_687["price"] if (nav_687.get("ok") and nav_687.get("price")) else p_687_fb
+
     today_iso = get_tw_now().strftime("%Y-%m-%d")
     tnx_dt_tag = f"({tnx_date_iso[5:]}收盤)" if tnx_date_iso else ""
-    zn_hint = f"・ZN美債期{zn_chg:+.2f}%" if zn_chg is not None else ""
-    delay_hint = f" ⚠️非當日即時，請對照盤前殖利率{zn_hint}" if (tnx_date_iso and tnx_date_iso < today_iso) else ""
+    zn_hint = f"・對照ZN美債期{zn_chg:+.2f}%" if zn_chg is not None else ""
+    tnx_delay = f" ⚠️美債非當日即時{zn_hint}" if (tnx_date_iso and tnx_date_iso < today_iso) else ""
+
+    tw_etf_live = bool(etf_m.get("00933B", {}).get("is_live") or etf_m.get("00985B", {}).get("is_live"))
+    tm_933 = nav_933.get("nav_time", "") or nav_985.get("nav_time", "")
+    tw_etf_lbl = f"台股ETF即時{f'(@{tm_933})' if tm_933 else ''}" if tw_etf_live else f"台股ETF最新{f'(@{tm_933})' if tm_933 else ''}"
 
     tnx_in_zone = (tnx_val >= 4.95)
     is_933_disc = bool(nav_933.get("ok") and nav_933.get("prem_pct") is not None and nav_933["prem_pct"] <= 0.0)
     is_687_disc = bool(nav_687.get("ok") and nav_687.get("prem_pct") is not None and nav_687["prem_pct"] <= 0.0)
     a_hit = tnx_in_zone and (is_933_disc or is_687_disc or (15.30 <= p_933 <= 15.60) or (27.00 <= p_687 <= 27.60))
+
     if a_hit:
-        a_status = f"🟢 觸發分批建倉！（^TNX={tnx_val:.2f}%{tnx_dt_tag} 進入 4.95~5.15% 區；00933B={p_933:.2f}[買區15.30~15.60] / 00687B={p_687:.2f}[買區27.00~27.60]{delay_hint}）"
+        a_status = f"🟢 觸發分批建倉！（^TNX={tnx_val:.2f}%{tnx_dt_tag}{tnx_delay} 進入 4.95~5.15% 區 ｜ {tw_etf_lbl}：00933B={p_933:.2f}[買區15.30~15.60] / 00687B={p_687:.2f}[買區27.00~27.60]）"
     elif tnx_val >= 4.85:
-        a_status = f"🟡 逼近偷跑線（^TNX={tnx_val:.2f}%{tnx_dt_tag}，距 4.95% 僅 {4.95 - tnx_val:+.2f}%；00933B={p_933:.2f} / 00687B={p_687:.2f}{delay_hint}）"
+        a_status = f"🟡 逼近偷跑線（^TNX={tnx_val:.2f}%{tnx_dt_tag}{tnx_delay}，距 4.95% 僅 {4.95 - tnx_val:+.2f}% ｜ {tw_etf_lbl}：00933B={p_933:.2f} / 00687B={p_687:.2f}）"
     else:
-        a_status = f"⚪ 未觸發（^TNX={tnx_val:.2f}%{tnx_dt_tag} < 4.95%；00933B={p_933:.2f} / 00687B={p_687:.2f}{delay_hint}）"
+        a_status = f"⚪ 未觸發（^TNX={tnx_val:.2f}%{tnx_dt_tag}{tnx_delay} < 4.95% ｜ {tw_etf_lbl}：00933B={p_933:.2f} / 00687B={p_687:.2f}）"
 
     b_status = "🟢 已轉降息循環！新資金由短債轉向長債 (00933B/00687B) 鎖利" if fed_cut_signal else "⚪ 尚未轉向降息（維持 00985B 短債為主、靜待 Fed 點陣圖轉鴿）"
 
@@ -123,16 +147,17 @@ def evaluate_bond_4_sentinels(tnx_val: float, fx_now: float, etf_m: dict, bond_n
         c_status = f"✅ 匯率安全（USD/TWD={fx_now:.3f} > 31.5，無立即匯損壓力）"
 
     d_parts, d_alerts = [], []
-    for code_b, p_b, nv in [("00985B", p_985, nav_985), ("00933B", p_933, nav_933), ("00687B", p_687, nav_687)]:
-        if nv.get("ok") and nv.get("prem_pct") is not None:
-            pr_v = nv["prem_pct"]
+    for code_b, p_fb, nv in [("00985B", p_985_fb, nav_985), ("00933B", p_933_fb, nav_933), ("00687B", p_687_fb, nav_687)]:
+        if nv.get("ok") and nv.get("price") and nv.get("nav") and nv.get("prem_pct") is not None:
+            p_sync, nav_sync, pr_v = nv["price"], nv["nav"], nv["prem_pct"]
+            tm_tag = f" @{nv['nav_time']}" if nv.get("nav_time") else ""
             if pr_v > 0.5:
                 d_alerts.append(f"{code_b}溢價{pr_v:+.2f}%")
-                d_parts.append(f"{code_b}:{p_b:.2f}/淨{nv['nav']:.2f}(🚨{pr_v:+.2f}%)")
+                d_parts.append(f"{code_b}:{p_sync:.2f}/淨{nav_sync:.2f}(🚨{pr_v:+.2f}%{tm_tag})")
             else:
-                d_parts.append(f"{code_b}:{p_b:.2f}/淨{nv['nav']:.2f}({pr_v:+.2f}%)")
+                d_parts.append(f"{code_b}:{p_sync:.2f}/淨{nav_sync:.2f}({pr_v:+.2f}%{tm_tag})")
         else:
-            d_parts.append(f"{code_b}:{p_b:.2f}(淨值待查官網)")
+            d_parts.append(f"{code_b}:{p_fb:.2f}(淨值待查官網)")
 
     if d_alerts:
         d_status = f"🚨 紅燈禁追買！【{'、'.join(d_alerts)} > 0.5%】（{' ｜ '.join(d_parts)}）"
@@ -160,29 +185,47 @@ def build_bond_4_sentinels_html(sentinels: dict) -> str:
     """)
 
 def _format_sector_struct_line(sec: dict, as_html: bool = True) -> str:
-    """v65.4 強化 (B1)：並列顯示各類股漲跌幅與成交值佔比（電子 >68% 主流回流 / <55% 撤退防禦）"""
+    """v65.5 強化 (Bug 5 + N2 + N4)：OTC 即時背離與盤後類股佔比分離，盤中強制加註 [T-1收盤]"""
     if not sec:
         return ""
-    parts = []
+    otc_part = ""
     if sec.get("otc_chg") is not None:
         v = sec["otc_chg"]
         div_s = f" [背離差{sec['otc_div']:+.2f}%]" if sec.get("otc_div") is not None else ""
-        parts.append(f"櫃買OTC <b style='color:{'#ff8a80' if v>=0 else '#69f0ae'};'>{v:+.2f}%</b>{div_s}" if as_html else f"櫃買OTC {v:+.2f}%{div_s}")
+        otc_part = f"櫃買OTC <b style='color:{'#ff8a80' if v>=0 else '#69f0ae'};'>{v:+.2f}%</b>{div_s}" if as_html else f"櫃買OTC {v:+.2f}%{div_s}"
+
+    sec_parts = []
     for k, vk, nm in [("elec_chg", "elec_val_pct", "電子"), ("semi_chg", "semi_val_pct", "半導體"), ("fin_chg", "fin_val_pct", "金融"), ("non_ef_chg", "non_ef_val_pct", "非金電")]:
         if sec.get(k) is not None:
             v = sec[k]
             vp = sec.get(vk)
             vp_s = f"(佔{vp:.1f}%)" if vp is not None else ""
-            parts.append(f"{nm} <b style='color:{'#ff8a80' if v>=0 else '#69f0ae'};'>{v:+.2f}%</b>{vp_s}" if as_html else f"{nm} {v:+.2f}%{vp_s}")
-    if not parts:
+            sec_parts.append(f"{nm} <b style='color:{'#ff8a80' if v>=0 else '#69f0ae'};'>{v:+.2f}%</b>{vp_s}" if as_html else f"{nm} {v:+.2f}%{vp_s}")
+
+    if not otc_part and not sec_parts:
         return ""
+
     tag = sec.get("tag", "")
+    is_t1 = bool(sec.get("is_t1_intraday", False))
+    ref_d = sec.get("bfiamu_date_iso") or sec.get("date_iso", "")
+    t1_prefix = f"[T-1收盤 {ref_d[5:]}] " if (is_t1 and ref_d) else ("[T-1收盤] " if is_t1 else "")
+
     evp = sec.get("elec_val_pct")
     flow_hint = ""
     if evp is not None:
-        if evp >= 68.0: flow_hint = " ｜ 🔥電子資金回流(>68%)"
-        elif evp < 55.0: flow_hint = " ｜ 🛡️電子資金撤退(<55%)"
-    return f"• <b>類股與資金佔比</b>：{tag}{flow_hint}（{' ｜ '.join(parts)}）<br>" if as_html else f"{tag}{flow_hint}（{' / '.join(parts)}）"
+        t1_f = "(T-1)" if is_t1 else ""
+        if evp >= 68.0: flow_hint = f" ｜ 🔥電子資金回流(>68%{t1_f})"
+        elif evp < 55.0: flow_hint = f" ｜ 🛡️電子資金撤退(<55%{t1_f})"
+
+    joined_sec = (" ｜ ".join(sec_parts) if as_html else " / ".join(sec_parts))
+    if otc_part and joined_sec:
+        detail_str = f"{otc_part} ｜ {t1_prefix}{joined_sec}" if as_html else f"{otc_part} / {t1_prefix}{joined_sec}"
+    elif otc_part:
+        detail_str = otc_part
+    else:
+        detail_str = f"{t1_prefix}{joined_sec}"
+
+    return f"• <b>類股與資金佔比</b>：{tag}{flow_hint}（{detail_str}）<br>" if as_html else f"{tag}{flow_hint}（{detail_str}）"
 
 def _wrap_svg_zoom(svg_xml: str, zoom_mode: str = "auto") -> str:
     b64_svg = base64.b64encode(svg_xml.encode("utf-8")).decode("utf-8")
@@ -397,8 +440,9 @@ def build_daily_summary_and_3day_card_html(
     elif is_intraday:
         sub_t = "盤中即時控盤 ＆ 10 秒決策"
         c1_concl = f"{'🟢 盤中強彈攻堅' if chg_tw>=1.5 else ('🔴 盤中急殺測撐' if chg_tw<=-1.5 else '🟡 盤中多空拉鋸')}（{pos_240}）"
+        est_v_txt = f"｜預估量 <b>{fleet['val_yi_est']:,.0f}億({fleet['val_ratio_est']:.2f}x)</b>" if fleet.get("val_mode") == "INTRADAY_LIVE" else ""
         c1_lines = [
-            f"• <b>即時點位</b>：{tw:,.0f} ({chg_tw:+.2f}%)，{pos_5}｜上壓 10MA({ma10:,.0f})",
+            f"• <b>即時點位</b>：{tw:,.0f} ({chg_tw:+.2f}%)，{pos_5}{est_v_txt}",
             f"• <b>結構觀察</b>：{sec_tag or '追蹤核心權值與中小型同步度'}",
             "• <b>盤中紀律</b>：紅燈反彈嚴禁追高，高波動股以 13:15 後收盤確認"
         ]
@@ -686,7 +730,7 @@ def build_forecast_responsive_cards_html(forecast: dict) -> str:
 build_forecast_mobile_cards_html = build_forecast_responsive_cards_html
 
 # ==========================================
-# 4. 盤面族群格式化 ＋ 8 大【結論：說明】高可讀性面板（含 B1 資金佔比 ＋ A1 Top 20 DNA）
+# 4. 盤面族群格式化 ＋ 8 大【結論：說明】高可讀性面板
 # ==========================================
 def compute_tw_hot_sectors(records: list[dict]) -> dict:
     if not records:
@@ -724,9 +768,12 @@ def build_8_indicator_panels_html(
     sb_fini_oi: int, sb_margin_2d: float, sb_margin_2d_pct: float, sb_margin_dd: float,
     sb_maint: float, sb_basis: float, sb_consec_cover: int, sb_cover_3d: int,
     sb_limit_up: int, sb_limit_dn: int, vix_now: float, vix_chg: float, tnx_val: float, tnx_chg: float,
-    sox_chg: float, tsm_chg: float, tsm_ext: str, nvda_chg: float, nvda_ext: str, fx_now: float, fx_stopped_dep: bool
+    sox_chg: float, tsm_chg: float, tsm_ext: str, nvda_chg: float, nvda_ext: str, fx_now: float, fx_stopped_dep: bool,
+    top20_dna_override: dict = None
 ) -> str:
     now_tw = get_tw_now()
+    today_iso = now_tw.strftime("%Y-%m-%d")
+    is_intraday_live = bool(fleet.get("is_intraday_live", False))
 
     def _panel(title, concl, explain_html, meaning, accent):
         return (
@@ -740,15 +787,16 @@ def build_8_indicator_panels_html(
     adv_r, is_br_stale = breadth["adv_ratio_pct"], bool(breadth.get("is_stale_intraday", False))
     core_up, core_dn, core_adv = breadth.get("core_rt_up", 0), breadth.get("core_rt_dn", 0), breadth.get("core_rt_adv_pct", 50.0)
     sec_struct_html = _format_sector_struct_line(fleet.get("sector_struct", {}), as_html=True)
-    t20_dna = (scan_data or {}).get("top20_dna", {})
-    dna_html = f"• <b>🏆 近5日漲幅Top20 DNA</b>：{t20_dna['tag']}<br>" if t20_dna.get("valid") else ""
+    t20_dna = (scan_data or {}).get("top20_dna") or top20_dna_override or {}
+    dna_src = f" <span style='color:#94a3b8; font-size:12px;'>[{t20_dna['source']}]</span>" if t20_dna.get("source") else ""
+    dna_html = f"• <b>🏆 近5日漲幅Top20 DNA</b>：{t20_dna['tag']}{dna_src}<br>" if t20_dna.get("valid") else ""
     if is_br_stale:
         c1_concl = f"{'🟢 盤中權值偏多' if (core_adv>=70 or fleet['twii_chg_pct']>=1.5) else ('🔴 盤中權值偏弱' if (core_adv<=30 or fleet['twii_chg_pct']<=-1.5) else '⚖️ 盤中權值震盪')}（權值上漲比 {core_adv:.0f}%）"
         c1_body = f"• <b>盤中權值溫度</b>：上漲 {core_up} 檔 ／ 下跌 {core_dn} 檔<br>{sec_struct_html}{dna_html}• <span style='color:#94a3b8;'>前日收盤參考：漲 {breadth['up_cnt']:,} ／ 跌 {breadth['dn_cnt']:,}</span>" + (f"{tw_hot_sec_info['hot_html']}" if scan_data else "")
     else:
         c1_concl = "🚀 全面普漲／廣度推力爆發" if (adv_r >= 85 or sb_limit_up >= 100) else ("🟢 多方家數佔優" if adv_r >= 55 else ("🚨 空方恐慌普跌" if adv_r <= 25 else "⚖️ 盤面分化震盪"))
         c1_body = f"• <b>全市場家數</b>：上漲 <b style='color:#ff8a80;'>{breadth['up_cnt']:,}</b> ／ 下跌 <b style='color:#69f0ae;'>{breadth['dn_cnt']:,}</b>（上漲比 <b>{adv_r:.1f}%</b>）<br>• <b>漲跌停家數</b>：漲停 <b style='color:#ff8a80;'>{sb_limit_up}</b> ／ 跌停 <b style='color:#69f0ae;'>{sb_limit_dn}</b><br>{sec_struct_html}{dna_html}" + (f"{tw_hot_sec_info['hot_html']}" if scan_data else "")
-    p1 = _panel("1. 🔥 台股廣度／資金佔比／DNA", c1_concl, c1_body, "📖 判讀：電子成交佔比 >68% 表主流資金回流、<55% 表防禦撤退；Top20 DNA 可辨識當下獎勵超跌反彈或順勢創高。", "#ff4d4f")
+    p1 = _panel("1. 🔥 台股廣度／資金佔比／DNA", c1_concl, c1_body, "📖 判讀：電子成交佔比 >68% 表主流資金回流、<55% 表防禦撤退（盤中類股佔比為 T-1 收盤）；Top20 DNA 辨識超跌反彈或順勢創高。", "#ff4d4f")
 
     hol = us_data.get("holiday_info", {})
     c2_concl = f"🇺🇸 美股【{hol['holiday_name']}】休市（僅期貨薄量）" if hol.get("is_holiday") else ("🚨 恐慌爆表（VIX ≧ 30）" if vix_now >= 30 else ("🔥 半導體強彈修復" if sox_chg >= 2.0 else ("⚠️ 避險情緒偏高（VIX 20~29）" if vix_now >= 20 else "☀️ 風險偏好穩健")))
@@ -781,6 +829,8 @@ def build_8_indicator_panels_html(
     )
     p4 = _panel("4. 🛡️ 融資維持率與曲線", c4_concl, c4_body, "📖 判讀：整戶破 150% 觸發追繳；21:00 前顯示 T-1 舊值；只要 30日融資減幅 ≧ 大盤跌幅即代表浮額已洗淨。", "#00e676")
 
+    fut_is_t1 = bool(is_intraday_live and _norm_iso_date(deriv.get("fut_date", "")) < today_iso)
+    fut_t1_badge = " <span style='color:#94a3b8; font-size:12px;'>[T-1盤後]</span>" if fut_is_t1 else ""
     spec_ok = bool(deriv.get("top_spec_valid", False))
     spec_hint = f"，但特定法人前五 {deriv['top5_spec_net']:+,} 口偏多對沖" if (spec_ok and sb_fini_oi < -60000 and (deriv["top5_spec_net"] or 0) > 0) else ""
     if sb_fini_oi < -80000: c5_concl = f"🚨 外資帳面極限重空 ({sb_fini_oi:+,}口){spec_hint}"
@@ -793,15 +843,17 @@ def build_8_indicator_panels_html(
     b_txt = f"{'正價差' if sb_basis >= 0 else '逆價差'} <b>{sb_basis:+.0f}點</b>" if deriv.get("basis_valid") else deriv["basis_src"]
     night_seg5 = _format_night_tx_segment(deriv, now_tw, nq_chg_override=us_data.get("nq_chg"), as_html=True)
     c5_body = (
-        f"• <b>大台外資</b>：<b>{sb_fini_oi:+,}</b>（含夜盤ΔOI <b>{deriv['fini_tx_oi_delta']:+,}</b> ／ 日盤 <b>{deriv['fini_tx_chg']:+,}</b>）<br>"
+        f"• <b>大台外資{fut_t1_badge}</b>：<b>{sb_fini_oi:+,}</b>（含夜盤ΔOI <b>{deriv['fini_tx_oi_delta']:+,}</b> ／ 日盤 <b>{deriv['fini_tx_chg']:+,}</b>）<br>"
         f"• <b>投信／自營</b>：投信 <b>{deriv['sitc_tx_oi']:+,}</b>(日{deriv['sitc_tx_chg']:+,}) ｜ 自營 <b>{deriv['dealer_tx_oi']:+,}</b>(日{deriv['dealer_tx_chg']:+,})<br>"
         f"{spec_line}"
         f"• <b>實質與散戶</b>：外+投淨額 <b>{deriv['real_fini_oi']:+,}</b> ｜ 小台散戶 <b>{deriv['retail_mtx_oi']:+,}</b>(日{deriv['retail_mtx_chg']:+,}) ｜ 價差：{b_txt}<br>"
         f"• <b>夜盤動態</b>：{night_seg5 or '待更新'}<br>"
         f"• <b>外資空單成本</b>：約 <b>{deriv['est_short_cost']:,.0f}</b>（獲利 {deriv['short_profit_pts']:+,.0f}點・連補 {sb_consec_cover}日 / 3日 {sb_cover_3d:+,}口）"
     )
-    p5 = _panel("5. 📊 大小台期貨＆特定法人＆夜盤", c5_concl, c5_body, "📖 判讀：括號並排顯示『含夜盤ΔOI』與『日盤淨交易量』；外資空單常含 ETF 避險，須對照特定法人與實質淨額。", "#ffd54f")
+    p5 = _panel("5. 📊 大小台期貨＆特定法人＆夜盤", c5_concl, c5_body, "📖 判讀：括號並排顯示『含夜盤ΔOI』與『日盤淨交易量』；盤中法人部位為 T-1 盤後結算，須對照特定法人與實質淨額。", "#ffd54f")
 
+    spot_is_t1 = bool(is_intraday_live and _norm_iso_date(deriv.get("twse_date", "")) < today_iso)
+    spot_t1_badge = " [T-1盤後]" if spot_is_t1 else ""
     pcr_v, wh_v = deriv["pc_ratio"], deriv["warrant_hedge_yi"]
     c6_concl = "🟢 選擇權下檔撐盤強 (PCR > 120%)" if pcr_v >= 120 else ("🔴 買權反壓沉重 (PCR < 80%)" if pcr_v < 80 else "⚖️ 選擇權多空拉鋸 (PCR 80%~120%)")
     max_oi_line = (f"• <b>Max OI 箱型 ({deriv['max_oi_contract']})</b>：天花板 <b>{deriv['max_oi_call_strike']:,}</b> ({deriv['max_oi_call_oi']:,}口) ／ 地板 <b>{deriv['max_oi_put_strike']:,}</b> ({deriv['max_oi_put_oi']:,}口)<br>"
@@ -815,14 +867,14 @@ def build_8_indicator_panels_html(
             tot_a_both = round(deriv["spot_total_yi"] + deriv["otc_total_yi"], 1)
             otc_spot_line = f"<br>• <b>上櫃＆上市櫃合計</b>：上櫃外資 <b>{deriv['otc_fini_yi']:+.1f}億</b> / 合計 <b>{deriv['otc_total_yi']:+.1f}億</b>（雙市外資 <b>{tot_f_both:+.1f}億</b> / 三大 <b>{tot_a_both:+.1f}億</b>）"
         spot_lines = (
-            f"• <b>上市外資 ({deriv.get('twse_date','')})</b>：<b style='color:{'#ff8a80' if deriv['spot_fini_yi']>=0 else '#69f0ae'};'>{deriv['spot_fini_yi']:+.1f} 億</b>（{sc_lbl}）<br>"
+            f"• <b>上市外資 ({deriv.get('twse_date','')}{spot_t1_badge})</b>：<b style='color:{'#ff8a80' if deriv['spot_fini_yi']>=0 else '#69f0ae'};'>{deriv['spot_fini_yi']:+.1f} 億</b>（{sc_lbl}）<br>"
             f"• <b>上市內資</b>：投信 <b>{deriv['spot_sitc_yi']:+.1f}億</b> ｜ 自營自行 <b>{deriv['spot_dealer_self_yi']:+.1f}億</b> ｜ 避險 <b>{wh_v:+.1f}億</b><br>"
             f"• <b>上市三大合計</b>：<b>{deriv['spot_total_yi']:+.1f} 億</b>（Sum-Check 通過）{otc_spot_line}"
         )
     else:
         spot_lines = f"• <b>自營權證避險</b>：<b>{wh_v:+.2f} 億</b>（現貨待盤後）"
-    c6_body = f"• <b>選擇權 PCR</b>：<b style='color:#ffd54f;'>{pcr_v:.1f}%</b><br>{max_oi_line}{spot_lines}"
-    p6 = _panel("6. 🎯 PCR＆Max OI＆雙市現貨", c6_concl, c6_body, "📖 判讀：Max OI 為莊家短線天花板與地板；對照上市與上櫃外資動向可看穿拉積盤與中小型倒貨。", "#38bdf8")
+    c6_body = f"• <b>選擇權 PCR{spot_t1_badge}</b>：<b style='color:#ffd54f;'>{pcr_v:.1f}%</b><br>{max_oi_line}{spot_lines}"
+    p6 = _panel("6. 🎯 PCR＆Max OI＆雙市現貨", c6_concl, c6_body, "📖 判讀：Max OI 為莊家短線天花板與地板；盤中為 T-1 盤後結算，對照上市與上櫃外資動向可看穿拉積盤與中小型倒貨。", "#38bdf8")
 
     near_60_ma5, above_day_ma5, above_60_ma20 = (fleet["twii_now"] >= fleet["k60_ma5"] * 0.997), (fleet["twii_now"] >= fleet["ma5"]), (fleet["twii_now"] >= fleet["k60_ma20"])
     is_heavy_drop, k60_j_falling = (fleet["twii_chg_pct"] <= -2.0), (fleet["k60_j"] < fleet["k60_j_prev"])
@@ -846,7 +898,7 @@ def build_8_indicator_panels_html(
 
     cs_alert, cs_str = us_data.get("credit_spread_alert", False), us_data.get("credit_spread_str", "信用利差常態")
     tnx_dt = us_data.get("tnx_date_iso", "")
-    tnx_dt_s = f" [{tnx_dt[5:]}]" if tnx_dt else ""
+    tnx_dt_s = f" [{tnx_dt[5:]}收盤]" if tnx_dt else ""
     zn_v = us_data.get("zn_chg", None)
     zn_s = f" ｜ ZN美債期 <b>{zn_v:+.2f}%</b>" if zn_v is not None else ""
     if (tnx_val >= 5.0 or cs_alert) and fx_now >= 32.5: c8_concl = "🚨 雙紅燈外資提款／信用利差警戒"
@@ -873,11 +925,16 @@ def build_8_indicator_panels_html(
 # ==========================================
 def build_market_outpost_line_v244(fleet: dict, radar: dict, deriv: dict, forecast: dict, tnx_val: float, fx_now: float, ban_active: bool, next_ev: dict, us_data: dict = None) -> str:
     tw = fleet["twii_now"]
+    today_iso = get_tw_now().strftime("%Y-%m-%d")
+    is_intraday_live = bool(fleet.get("is_intraday_live", False))
     pos_60, pos_120, pos_240 = (">=" if tw >= fleet["ma60"] else "<"), (">=" if tw >= fleet["ma120"] else "<"), (">=" if tw >= fleet["ma240"] else "<")
     ban_tag = "限空令生效中(凍結借券賣減看多加分)" if ban_active else "無限空令"
     esc_tag = "/⚠️政策逃命波" if radar["is_policy_escape_wave"] else ""
     b2_tag = f"四軌落底:{'✅' + radar['b2_detail'] if radar['b2_ok'] else '未達標'}"
     ev_tag = f"近3日事件:{next_ev['日期']}{next_ev['_short']}(倒數{next_ev['_days']}天)" if (next_ev and next_ev["_days"] <= 3) else (f"下個事件:{next_ev['日期']}{next_ev['_short']}" if next_ev else "無近事件")
+    msci_today = bool(next_ev and next_ev.get("_days") == 0 and ("MSCI" in str(next_ev.get("重大風險事件", ""))))
+    msci_s = "・MSCI尾盤爆量" if msci_today else ""
+
     pr = forecast["probs"]
     hol = (us_data or {}).get("holiday_info", {})
     hol_tag = f" | 🇺🇸美股{hol['holiday_name']}休市" if hol.get("is_holiday") else ""
@@ -885,16 +942,26 @@ def build_market_outpost_line_v244(fleet: dict, radar: dict, deriv: dict, foreca
     night_seg = f" | {night_txt}" if night_txt else ""
     spec_seg = f"/前五特法={deriv['top5_spec_net']:+,}/前十={deriv['top10_spec_net']:+,}" if deriv.get("top_spec_valid") else ""
     sc_c, sc_sum = deriv.get("spot_fini_consec", 0), deriv.get("spot_fini_consec_sum", deriv.get("spot_fini_5d_sum", 0.0))
-    spot_tag = f" | 現貨Sum-Check:外{deriv['spot_fini_yi']:+.1f}/投{deriv['spot_sitc_yi']:+.1f}/自營{deriv['spot_dealer_self_yi']+deriv['warrant_hedge_yi']:+.1f}=合計{deriv['spot_total_yi']:+.1f}億(外資連{sc_c:+d}日/{sc_sum:+.0f}億)" if deriv.get("spot_valid") else ""
-    val_tag = f"量{fleet.get('val_yi',0):,.0f}億{'(T-1)' if fleet.get('val_is_stale') else ''}"
-    evp = fleet.get("sector_struct", {}).get("elec_val_pct")
-    evp_seg = f"/電子佔{evp:.1f}%" if evp is not None else ""
+
+    fut_t1 = "[T-1]" if (is_intraday_live and _norm_iso_date(deriv.get("fut_date", "")) < today_iso) else ""
+    spot_t1 = "[T-1]" if (is_intraday_live and _norm_iso_date(deriv.get("twse_date", "")) < today_iso) else ""
+    spot_tag = f" | 現貨Sum-Check{spot_t1}:外{deriv['spot_fini_yi']:+.1f}/投{deriv['spot_sitc_yi']:+.1f}/自營{deriv['spot_dealer_self_yi']+deriv['warrant_hedge_yi']:+.1f}=合計{deriv['spot_total_yi']:+.1f}億(外資連{sc_c:+d}日/{sc_sum:+.0f}億)" if deriv.get("spot_valid") else ""
+
+    if fleet.get("val_mode") == "INTRADAY_LIVE":
+        val_tag = f"累計{fleet['val_yi_live']:,.0f}億/預估{fleet['val_yi_est']:,.0f}億({fleet['val_ratio_est']:.2f}x{msci_s})"
+    else:
+        val_tag = f"量{fleet.get('val_yi',0):,.0f}億{'(T-1)' if fleet.get('val_is_stale') else ''}{msci_s}"
+
+    sec_s = fleet.get("sector_struct", {})
+    evp = sec_s.get("elec_val_pct")
+    evp_t1 = "(T-1)" if sec_s.get("is_t1_intraday") else ""
+    evp_seg = f"/電子佔{evp:.1f}%{evp_t1}" if evp is not None else ""
     return (
         f"[大盤前哨] 加權={tw:,.1f}({fleet['twii_chg_pct']:+.2f}%・{val_tag}{evp_seg}・{fleet['date_str']}){night_seg}{hol_tag} | "
         f"位階:{pos_60}60MA({fleet['ma60']:,.0f})/{pos_120}120MA({fleet['ma120']:,.0f})/{pos_240}240MA({fleet['ma240']:,.0f})/月20MA({fleet['m_ma20']:,.0f}) | "
         f"模組0燈號:{radar['lamp_short']}(預警{radar['w_count']}/5・落底{radar['b_count']}/5・{b2_tag}{esc_tag}) | "
         f"預測機率:基準{pr['base']}%/樂觀{pr['bull']}%/保守{pr['bear']}% | "
-        f"大台外資OI={deriv['fini_tx_oi']:+,}(ΔOI{deriv['fini_tx_oi_delta']:+,}/日盤{deriv['fini_tx_chg']:+,}){spec_seg}/小台散戶={deriv['retail_mtx_oi']:+,}{spot_tag} | {ban_tag} | PCR={deriv['pc_ratio']:.1f}% | ^TNX={tnx_val:.2f}% | TWD={fx_now:.3f} | {ev_tag}"
+        f"大台外資OI{fut_t1}={deriv['fini_tx_oi']:+,}(ΔOI{deriv['fini_tx_oi_delta']:+,}/日盤{deriv['fini_tx_chg']:+,}){spec_seg}/小台散戶={deriv['retail_mtx_oi']:+,}{spot_tag} | {ban_tag} | PCR{spot_t1}={deriv['pc_ratio']:.1f}% | ^TNX={tnx_val:.2f}% | TWD={fx_now:.3f} | {ev_tag}"
     )
 
 def build_market_panorama_package_v244(
@@ -906,7 +973,10 @@ def build_market_panorama_package_v244(
     fx_stopped_dep: bool, portfolio_summary: dict = None, include_portfolio: bool = True,
     bond_sentinels: dict = None, news_items: list[dict] = None, top20_dna: dict = None
 ) -> str:
-    """🌍 按鈕 0（v65.4）：對接淘金客 v25.1，補入類股資金佔比 (B1) 與近 5 日 Top 20 DNA (A1)"""
+    """🌍 按鈕 0（v65.5）：盤中預估量＋MSCI警語＋Top20 DNA 自動連動＋盤後欄位 [T-1] 全防呆"""
+    today_iso = get_tw_now().strftime("%Y-%m-%d")
+    is_intraday_live = bool(fleet.get("is_intraday_live", False))
+
     vix_q = us_data["quotes"].get("%5EVIX", {})
     vix_now, vix_chg = vix_q.get("close", 0.0), vix_q.get("chg_pct", 0.0)
     sox_chg = us_data["quotes"].get("%5ESOX", {}).get("chg_pct", 0.0)
@@ -915,16 +985,30 @@ def build_market_panorama_package_v244(
     tsm_ext = f"({tsm_q['ext_label']})" if tsm_q.get("ext_label") else ""
     nvda_ext = f"({nvda_q['ext_label']})" if nvda_q.get("ext_label") else ""
     tnx_val, tnx_chg = us_data.get("tnx_val", 0.0), us_data.get("tnx_chg", 0.0)
-    tnx_dt_s = f"[{us_data.get('tnx_date_iso','')[5:]}]" if us_data.get("tnx_date_iso") else ""
+    tnx_dt_s = f"[{us_data.get('tnx_date_iso','')[5:]}收盤]" if us_data.get("tnx_date_iso") else ""
 
     f_info = _compute_retail_fear_index(sb_maint, deriv["pc_ratio"], vix_now, deriv["retail_mtx_oi"], deriv["warrant_hedge_yi"])
     sec_txt = _format_sector_struct_line(fleet.get("sector_struct", {}), as_html=False) or "待結算"
-    if fleet.get("val_yi", 0) > 0:
-        val_yi_s = f"{fleet['val_yi']:,.1f}億(⚠️{fleet.get('val_date_iso','T-1')}舊值・今日待補查)" if fleet.get("val_is_stale") else f"{fleet['val_yi']:,.1f}億"
-    else:
-        val_yi_s = "盤中待結算"
 
-    dna_line = f"• 近5日漲幅Top20 DNA：{top20_dna['tag']}（領漲：{top20_dna['top5_str']}）" if (top20_dna and top20_dna.get("valid")) else "• 近5日漲幅Top20 DNA：尚未啟動 Layer 2 掃描"
+    # Bug 1：盤中即時累計成交額＋預估全天量＋預估量比；逢 MSCI 生效日加註爆量驗真警語
+    is_msci_day = any((ev.get("_days") == 0 and "MSCI" in str(ev.get("重大風險事件", ""))) for ev in (upcoming_ev_rows or []))
+    msci_vol_warn = " ⚠️MSCI尾盤換股爆量，需剔除尾盤驗真" if is_msci_day else ""
+    val_mode = fleet.get("val_mode", "POST_OFFICIAL")
+    if val_mode == "INTRADAY_LIVE":
+        val_yi_s = f"盤中累計 {fleet['val_yi_live']:,.1f}億 / 預估量 {fleet['val_yi_est']:,.1f}億（盤中預估量比 {fleet['val_ratio_est']:.2f}x・20日均量{fleet.get('val_20ma_yi',0):,.0f}億）{msci_vol_warn}"
+    elif val_mode == "POST_OFFICIAL" and fleet.get("val_yi", 0) > 0:
+        vr_s = f"（量比{fleet['val_ratio_est']:.2f}x）" if fleet.get("val_ratio_est", 0) > 0 else ""
+        val_yi_s = f"{fleet['val_yi']:,.1f}億{vr_s}{msci_vol_warn}"
+    elif fleet.get("val_yi", 0) > 0:
+        val_yi_s = f"{fleet['val_yi']:,.1f}億(⚠️{fleet.get('val_date_iso','T-1')}舊值・盤中即時量暫缺){msci_vol_warn}"
+    else:
+        val_yi_s = f"盤中待結算{msci_vol_warn}"
+
+    if top20_dna and top20_dna.get("valid"):
+        dna_src_s = f"[{top20_dna['source']}] " if top20_dna.get("source") else ""
+        dna_line = f"• 近5日漲幅Top20 DNA：{dna_src_s}{top20_dna['tag']}（領漲：{top20_dna['top5_str']}）"
+    else:
+        dna_line = "• 近5日漲幅Top20 DNA：尚未啟動 Layer 2 掃描"
 
     lines = [
         f"【淘金客 v25.1｜按鈕 0：大盤全景多空研判 ＆ 四水庫／債市哨兵戰情包】({now_str})",
@@ -952,25 +1036,33 @@ def build_market_panorama_package_v244(
     spec_txt = f" | 前五特法={deriv['top5_spec_net']:+,}/前十特法={deriv['top10_spec_net']:+,}口({deriv['top_spec_date']})" if deriv.get("top_spec_valid") else ""
     max_oi_txt = f" | MaxOI({deriv['max_oi_contract']}):天花板{deriv['max_oi_call_strike']:,}({deriv['max_oi_call_oi']:,}口)/地板{deriv['max_oi_put_strike']:,}({deriv['max_oi_put_oi']:,}口)" if deriv.get("max_oi_valid") else ""
 
+    # N4：盤中所有盤後 API 統一加註 [T-1盤後] 防呆
+    fut_t1_tag = " [T-1盤後]" if (is_intraday_live and _norm_iso_date(deriv.get("fut_date", "")) < today_iso) else ""
+    spot_t1_tag = " [T-1盤後]" if (is_intraday_live and _norm_iso_date(deriv.get("twse_date", "")) < today_iso) else ""
+    margin_t1_tag = " [T-1盤後]" if (is_intraday_live and _norm_iso_date(deriv.get("margin_date", "")) < today_iso) else ""
+
     sc_c, sc_sum = deriv.get("spot_fini_consec", 0), deriv.get("spot_fini_consec_sum", deriv.get("spot_fini_5d_sum", 0.0))
     sc_lbl = f"連買{sc_c}日({sc_sum:+.0f}億)" if sc_c > 0 else (f"連賣{abs(sc_c)}日({sc_sum:+.0f}億)" if sc_c < 0 else "持平")
-    spot_line = (f"上市Sum-Check({deriv.get('twse_date','')}):外資{deriv['spot_fini_yi']:+.1f}億({sc_lbl}) + 投信{deriv['spot_sitc_yi']:+.1f}億 + 自營自行{deriv['spot_dealer_self_yi']:+.1f}億 + 避險{deriv['warrant_hedge_yi']:+.1f}億 = 合計{deriv['spot_total_yi']:+.1f}億"
+    spot_line = (f"上市Sum-Check({deriv.get('twse_date','')}{spot_t1_tag}):外資{deriv['spot_fini_yi']:+.1f}億({sc_lbl}) + 投信{deriv['spot_sitc_yi']:+.1f}億 + 自營自行{deriv['spot_dealer_self_yi']:+.1f}億 + 避險{deriv['warrant_hedge_yi']:+.1f}億 = 合計{deriv['spot_total_yi']:+.1f}億"
                  if deriv.get("spot_valid") else f"自營避險={deriv['warrant_hedge_yi']:+.1f}億")
     if deriv.get("otc_spot_valid"):
         tot_f_both = round(deriv["spot_fini_yi"] + deriv["otc_fini_yi"], 1)
         tot_a_both = round(deriv["spot_total_yi"] + deriv["otc_total_yi"], 1)
         spot_line += f" ｜ 上櫃:外資{deriv['otc_fini_yi']:+.1f}億/三大合計{deriv['otc_total_yi']:+.1f}億（雙市外資{tot_f_both:+.1f}億/三大{tot_a_both:+.1f}億）"
 
+    zn_v = us_data.get("zn_chg", None)
+    zn_pkg_s = f" | ZN美債期={zn_v:+.2f}%" if zn_v is not None else ""
+
     lines.extend([
         br_line,
         f"2. [美股] {us_data['session_tag']} | VIX={vix_now:.2f}({vix_chg:+.1f}%) | 費半={sox_chg:+.2f}% | 台積ADR={tsm_chg:+.2f}%{tsm_ext} | 輝達={nvda_chg:+.2f}%{nvda_ext} | NQ={us_data.get('nq_chg',0):+.2f}% / ES={us_data.get('es_chg',0):+.2f}%({us_data.get('es_close',0):,.0f})",
         f"   ↳ 美股板塊：領漲[{us_up_short}] ｜ 領跌[{us_dn_short}]",
         f"3. [恐慌指數] {_strip_html(f_info['label'])}（維持率={f_info['s_maint']:.0f}/PCR={f_info['s_pcr']:.0f}/VIX={f_info['s_vix']:.0f}/小台權證={f_info['s_ret_w']:.0f}）",
-        f"4. [融資信用] 餘額={deriv['margin_balance_yi']:,.1f}億(單日{deriv['margin_chg_yi']:+.1f}億 / 近2日{sb_margin_2d:+.1f}億・{sb_margin_2d_pct:+.1f}% / 30日減-{sb_margin_dd:.1f}%) | 維持率={sb_maint:.1f}% ({deriv['margin_src']})",
-        f"5. [期貨特定法人與夜盤] ({deriv['fut_src']}) 大台外資={sb_fini_oi:+,}(ΔOI{deriv['fini_tx_oi_delta']:+,}/日盤{deriv['fini_tx_chg']:+,}) / 投信={deriv['sitc_tx_oi']:+,}(日{deriv['sitc_tx_chg']:+,}) / 自營={deriv['dealer_tx_oi']:+,}(日{deriv['dealer_tx_chg']:+,}) | 實質淨額={deriv['real_fini_oi']:+,}{spec_txt} | 小台散戶={deriv['retail_mtx_oi']:+,}(日{deriv['retail_mtx_chg']:+,}) | 價差={basis_txt} | {night_txt} | 外資空單成本約{deriv['est_short_cost']:,.0f}(連補{sb_consec_cover}日/3日{sb_cover_3d:+,}口)",
-        f"6. [PCR/MaxOI/現貨] PCR={deriv['pc_ratio']:.1f}%{max_oi_txt} | {spot_line}",
+        f"4. [融資信用{margin_t1_tag}] 餘額={deriv['margin_balance_yi']:,.1f}億(單日{deriv['margin_chg_yi']:+.1f}億 / 近2日{sb_margin_2d:+.1f}億・{sb_margin_2d_pct:+.1f}% / 30日減-{sb_margin_dd:.1f}%) | 維持率={sb_maint:.1f}% ({deriv['margin_src']})",
+        f"5. [期貨特定法人與夜盤{fut_t1_tag}] ({deriv['fut_src']}) 大台外資={sb_fini_oi:+,}(ΔOI{deriv['fini_tx_oi_delta']:+,}/日盤{deriv['fini_tx_chg']:+,}) / 投信={deriv['sitc_tx_oi']:+,}(日{deriv['sitc_tx_chg']:+,}) / 自營={deriv['dealer_tx_oi']:+,}(日{deriv['dealer_tx_chg']:+,}) | 實質淨額={deriv['real_fini_oi']:+,}{spec_txt} | 小台散戶={deriv['retail_mtx_oi']:+,}(日{deriv['retail_mtx_chg']:+,}) | 價差={basis_txt} | {night_txt} | 外資空單成本約{deriv['est_short_cost']:,.0f}(連補{sb_consec_cover}日/3日{sb_cover_3d:+,}口)",
+        f"6. [PCR/MaxOI/現貨{spot_t1_tag}] PCR={deriv['pc_ratio']:.1f}%{max_oi_txt} | {spot_line}",
         f"7. [微觀技術] 60分K:現價{fleet['twii_now']:,.0f} vs 5MA({fleet['k60_ma5']:,.0f})/20MA({fleet['k60_ma20']:,.0f})・J={fleet['k60_j']:.1f}({'↗' if fleet['k60_j']>=fleet['k60_j_prev'] else '↘'}) | 日KDJ:K={fleet['k9']:.1f}/D={fleet['d9']:.1f}/J={fleet['j9']:.1f} | 乖離:5MA({fleet['bias_5']:+.1f}%)/10MA({fleet['bias_10']:+.1f}%)/20MA({fleet['bias_20']:+.1f}%)",
-        f"8. [債匯利差] 美債10Y={tnx_val:.2f}%({tnx_chg:+.2f}%){tnx_dt_s} | {us_data.get('credit_spread_str','')} | USD/TWD={deriv['fx_now']:.3f}(日{deriv['fx_chg_ntd']:+.3f}・{'已止貶✅' if fx_stopped_dep else '續貶⚠️'})",
+        f"8. [債匯利差] 美債10Y={tnx_val:.2f}%({tnx_chg:+.2f}%){tnx_dt_s}{zn_pkg_s} | {us_data.get('credit_spread_str','')} | USD/TWD={deriv['fx_now']:.3f}(日{deriv['fx_chg_ntd']:+.3f}・{'已止貶✅' if fx_stopped_dep else '續貶⚠️'})",
         "",
         "=== 四、事件倒數（14天內）與三情境推演 ===",
         "• 重大事件：" + (" ｜ ".join([f"{ev['日期']}({ev['倒數狀態']}){ev['_short']}" for ev in upcoming_ev_rows if ev["_days"] <= 14][:5]) or "未來 14 天無重大事件"),
@@ -1042,8 +1134,9 @@ def build_mode_a_guard_package_v244(codes: list[str], source_label: str, batch_l
 def build_mode_b_deep_package_v244(
     codes: list[str], all_details: dict, price_dict_all: dict, outpost_line: str, now_str: str,
     live_tdcc_map: dict, holding_notes: dict, is_yellow_red: bool,
-    margin_sbl_map: dict = None, pair_swap_note: str = ""
+    margin_sbl_map: dict = None, pair_swap_note: str = "", max_loss_ntd: float = 15000.0, twd_cash_wan: float = 50.64
 ) -> str:
+    """🏆 模式 B（v65.5 / N3）：以損定倉自動連動『水庫四台幣現金上限』與『ATR%>4.5% 倉位減半』"""
     target_codes = codes[:5]
     pe_note = "【黃/紅燈殺估值期：嚴審產業P/E天花板】" if is_yellow_red else ""
     mode_title = f"決選 PK 比賽深檢戰情包（共 {len(target_codes)} 檔同場競技" if len(target_codes) >= 2 else "單股深度健檢戰情包（1 檔"
@@ -1085,12 +1178,44 @@ def build_mode_b_deep_package_v244(
             pe_s = f"{r['本益比(PE)']:.1f}x" if pd.notna(r.get("本益比(PE)")) else "N/A"
             dt_show = _resolve_day_trade(c, r.get("當沖率", ""), margin_sbl_map)
             inst_full = r.get("_inst_sum", r["法人動向"]) + (f" ｜ {sitc_5d_str}" if sitc_5d_str else "")
+
+            # N3：以損定倉試算（連動 ATR% > 4.5% 減半 ＋ 水庫四現金上限）
+            ent_p = float(r.get("現價", 0) or 0)
+            stp_p = float(r.get("鋼鐵防線", 0) or 0)
+            atr_num = r.get("_atr_num", np.nan)
+            if pd.isna(atr_num):
+                m_atr = re.search(r"(\d+(?:\.\d+)?)%", str(r.get("ATR%波動尺", "")))
+                atr_num = float(m_atr.group(1)) if m_atr else np.nan
+            is_high_atr = bool(pd.notna(atr_num) and float(atr_num) > 4.5)
+
+            if ent_p > 0:
+                eff_stp = stp_p if (0 < stp_p < ent_p * 0.99) else round(ent_p * 0.92, 2)
+                risk_sh = max(0.01, ent_p - eff_stp)
+                risk_pct = round((risk_sh / ent_p) * 100.0, 1)
+                raw_sh = int(max_loss_ntd // risk_sh)
+                after_atr_sh = (raw_sh // 2) if is_high_atr else raw_sh
+                cash_max_sh = int((max(0.0, twd_cash_wan) * 10000.0) // ent_p) if twd_cash_wan > 0 else after_atr_sh
+                final_sh = min(after_atr_sh, cash_max_sh)
+                final_lots = round(final_sh / 1000.0, 2)
+                final_wan = round((final_sh * ent_p) / 10000.0, 1)
+
+                caps = []
+                if is_high_atr:
+                    caps.append(f"⚠️ATR={float(atr_num):.1f}%>4.5%倉位減半(原{raw_sh:,}➔{after_atr_sh:,}股)")
+                if after_atr_sh > cash_max_sh:
+                    caps.append(f"⚠️受水庫四現金({twd_cash_wan:.2f}萬)上限約束")
+                cap_str = ("；" + "＋".join(caps)) if caps else "（✅符合水庫四現金與波動控倉）"
+                ps_line = f"• 以損定倉試算(最大虧損{max_loss_ntd/10000:.1f}萬｜現金{twd_cash_wan:.1f}萬)：現價{ent_p:.2f} vs 停損{eff_stp:.2f}(-{risk_pct:.1f}%) ➔ 實戰上限 {final_sh:,}股({final_lots:.2f}張) / 需資金約 {final_wan:.1f}萬{cap_str}"
+            else:
+                ps_line = "• 以損定倉試算：N/A"
+
             lines.extend([
                 f"=== 決選標的 {idx}：{c} {r['_raw_name']} {mkt_s} ===",
                 f"• 持倉帳務與排雷：{hold_s} ｜ 排雷/法說/控倉：{r.get('_risk_alert', '待查')}",
                 f"• 報價與賽道：現價={r['現價']}({r['今日%']:+.2f}% / 3日{r['3日%']:+.2f}%) | PR={r.get('PR強弱/毛利','N/A')} | 型態={r.get('_pattern_tag', r['短線屬性'])} | 穀倉={r['穀倉賽道與防墊料']} | CB={r.get('_cb', '➖')}",
                 f"• 財報三率與防墊料：三率(毛/營/淨)={r.get('三率(毛/營/淨)','N/A')}{r_trend} | 季報防墊料={anti_trap.get('note', 'N/A')}",
                 f"• 完整均線與城堡：5MA={r['_ma5']} / 10MA={r['_ma10']} / 20MA={r['_ma20']}({r.get('20MA扣抵', 'N/A')}) / 60MA={r['_ma60']} / 120MA={r['_ma120']} / 240MA={r['_ma240']} | 點線面:週10MA={r.get('_w_ma10','N/A')} / 月5MA={r.get('_m_ma5','N/A')} | 天花板={r['天花板(反壓)']} / 鋼鐵防線={r['鋼鐵防線']} / 停損={r['極限停損']}",
+                ps_line,
                 f"• DMI、乖離與波動：{r['DMI方向雙檢']} | 日J={r['日J值']} | BIAS10={r['BIAS10']} / BIAS20={r['BIAS20']} | ATR%={r['ATR%波動尺']}",
                 f"• 假突破三合一：5MA量比={r['5MA量比']}x (昨量比{r['昨日量比']}x / 預估{r['預估量(張)']:,}張) | 上影線%={up_sh} | 收盤位階={r['收盤位階']} | 當沖率={dt_show}",
                 f"• 量能與籌碼動能：OBV={r['OBV趨勢']} | RS20D={r['RS20D%']} | 法人Sum-Check={inst_full} | 大戶={_format_tdcc(r, live_tdcc_map)}",
@@ -1110,5 +1235,5 @@ def build_mode_b_deep_package_v244(
             ])
 
     pk_tail = f" ※本次傳入 {len(target_codes)} 檔同場 PK，請於最末段強制附加【決選優先排序表】排出第 1～{len(target_codes)} 順位！" if len(target_codes) >= 2 else ""
-    lines.append(f"[深檢結尾核對：實附 {len(target_codes)} 檔完畢] ➔ 請執行【淘金客 v25.1 模式B 模組 20 雙核深檢】（各支柱先結論後說明）：集中聯網補查主動ETF踩踏、法說催化劑與分點家數差！並對過關之 Top 1 標的強制附加【⚠️ 反證檢核（Bear Case）】：列出最可能賠錢的 2 個具體反證與無條件認錯失效價位！{pk_tail}")
+    lines.append(f"[深檢結尾核對：實附 {len(target_codes)} 檔完畢] ➔ 請執行【淘金客 v25.1 模式B 模組 20 雙核深檢】（各支柱先結論後說明）：集中聯網補查主動ETF踩踏、法說催化劑與分點家數差！並對過關之 Top 1 標的強制附加【⚠️ 反證檢核（Bear Case）】：列出最可能賠錢的 2 個具體反證與無條件認錯失效價位，並對照上方以損定倉建議張數！{pk_tail}")
     return "\n".join(lines)
