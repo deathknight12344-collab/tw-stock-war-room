@@ -38,7 +38,7 @@ R4_LARGE_CAP_SET = {
     "1216", "1301", "1303", "1326", "6505", "2207", "2603", "2609", "2615", "2912",
     "5871", "5876", "2881", "2882", "2891", "2886", "2884", "2885", "2892", "2880",
     "5880", "2883", "2887", "2890", "2801", "2812", "2834", "9910", "1476", "6139"
-} | GRANARY_1_CSP_COMMON | FINANCIAL_BLUE_CHIPS
+} | set(GRANARY_1_CSP_COMMON) | set(FINANCIAL_BLUE_CHIPS)
 
 def classify_r4_r5_tier(code: str) -> str:
     return "R4權值龍頭" if str(code).strip() in R4_LARGE_CAP_SET else "R5中小型"
