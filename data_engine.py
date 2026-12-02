@@ -27,6 +27,36 @@ from market_feeds import (
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ==========================================
+# v66.0 新增：R4 權值龍頭成分池（台灣50＋大型科技半導體權值）與動態分級／5/10/20MA口訣工具
+# ==========================================
+R4_LARGE_CAP_SET = {
+    "2330", "2317", "2454", "2308", "3711", "2382", "2303", "2357", "2345", "2383",
+    "3008", "3017", "3034", "3231", "3661", "6669", "2379", "2301", "2327", "2395",
+    "3037", "2368", "2449", "2360", "3443", "3533", "3653", "2059", "6239", "1519",
+    "1513", "1503", "2376", "4938", "2356", "2324", "2344", "2408", "6415", "5274",
+    "3529", "6515", "6223", "8046", "3189", "2353", "2412", "3045", "4904", "2002",
+    "1216", "1301", "1303", "1326", "6505", "2207", "2603", "2609", "2615", "2912",
+    "5871", "5876", "2881", "2882", "2891", "2886", "2884", "2885", "2892", "2880",
+    "5880", "2883", "2887", "2890", "2801", "2812", "2834", "9910", "1476", "6139"
+} | GRANARY_1_CSP_COMMON | FINANCIAL_BLUE_CHIPS
+
+def classify_r4_r5_tier(code: str) -> str:
+    return "R4權值龍頭" if str(code).strip() in R4_LARGE_CAP_SET else "R5中小型"
+
+def build_ma_defense_tag(curr_p: float, ma5: float, ma10: float, ma20: float) -> tuple[str, str]:
+    """回傳 (簡短相對位置口訣, 完整防守欄位文字)"""
+    if curr_p >= ma5:
+        pos = "🟢守5MA"
+    elif curr_p >= ma10:
+        pos = "🟡回測10MA"
+    elif curr_p >= ma20:
+        pos = "🟠破10MA減半警戒"
+    else:
+        pos = "🔴破20MA撤退"
+    full_str = f"{pos} (5MA:{ma5}/10MA:{ma10}/20MA:{ma20})"
+    return pos, full_str
+
+# ==========================================
 # 共用標記工具：高當沖警戒、三率分級紅牌與上市櫃標記
 # ==========================================
 def format_day_trade_tag(ratio_pct: float, note: str = "") -> str:
@@ -64,15 +94,165 @@ def _is_tw_electronics(code: str, name: str, sec_str: str = "") -> bool:
     return code[:2] in {"23", "24", "30", "31", "32", "33", "34", "35", "36", "37", "49", "52", "53", "54", "61", "62", "64", "65", "66", "67", "68", "80", "81", "82"}
 
 # ==========================================
-# 1. 技術指標、四軌落底、線性維持率校準與全浮動三情境預測引擎
+# 1. 技術指標、MACD、盾劍飛輪戰場雷達、四軌落底與全浮動三情境預測引擎
 # ==========================================
+def compute_macd_series(closes_arr) -> dict:
+    """計算標準 MACD (12, 26, 9) 之最新 DIF、MACD、柱狀體與方向"""
+    out = {"dif": 0.0, "macd": 0.0, "osc": 0.0, "osc_prev": 0.0, "dir_txt": "待計算", "bull": False}
+    try:
+        arr = np.array(closes_arr, dtype=float)
+        if len(arr) < 15:
+            return out
+        s = pd.Series(arr)
+        ema12 = s.ewm(span=12, adjust=False).mean()
+        ema26 = s.ewm(span=26, adjust=False).mean()
+        dif = ema12 - ema26
+        macd = dif.ewm(span=9, adjust=False).mean()
+        osc = dif - macd
+        d0, m0 = round(float(dif.iloc[-1]), 1), round(float(macd.iloc[-1]), 1)
+        o0, o1 = round(float(osc.iloc[-1]), 1), round(float(osc.iloc[-2]), 1)
+        if o0 >= 0:
+            dir_txt = "紅柱擴大↗" if o0 >= o1 else "紅柱縮腳↘"
+        else:
+            dir_txt = "綠柱收斂↗" if o0 > o1 else "綠柱擴大↘"
+        bull = bool((o0 >= 0) or (d0 > 0 and o0 > o1))
+        out = {"dif": d0, "macd": m0, "osc": o0, "osc_prev": o1, "dir_txt": dir_txt, "bull": bull}
+    except Exception:
+        pass
+    return out
+
+def compute_shield_sword_radar(
+    df_twii: pd.DataFrame, o_tw, h_tw, l_tw, c_tw, twii_now: float, twii_date_iso: str,
+    ma5: float, ma10: float, ma20: float, ma60: float, ma120: float,
+    twii_30d_dd_pct: float, twii_consec_above_ma10: int,
+    val_ratio_est: float, val_gt_prev: bool, bottom_4track: dict
+) -> dict:
+    """v66.0 新增：盾劍飛輪 v1.0 戰場雷達（短空/長空分流 ＋ 點1底部K棒辨識 ＋ 四階段狀態總結）"""
+    d_macd = compute_macd_series(c_tw[-180:])
+
+    # 週 K MACD（精準處理週一新週次與當週即時覆寫）
+    w_series = df_twii["Close"].resample("W-FRI").last().dropna()
+    w_closes = w_series.values.astype(float)
+    if len(w_closes) > 0:
+        try:
+            cur_dt = datetime.datetime.strptime(twii_date_iso[:10], "%Y-%m-%d").date()
+            last_w_dt = w_series.index[-1].date()
+            if cur_dt.isocalendar()[:2] > last_w_dt.isocalendar()[:2]:
+                w_closes = np.append(w_closes, twii_now)
+            else:
+                w_closes[-1] = twii_now
+        except Exception:
+            w_closes[-1] = twii_now
+    w_macd = compute_macd_series(w_closes[-120:])
+
+    # 60MA 季線扣抵斜率 ＆ 站穩 60/120MA 連日統計
+    ma60_prev1 = round(float(np.mean(c_tw[-61:-1])), 1) if len(c_tw) >= 61 else ma60
+    ma60_prev5 = round(float(np.mean(c_tw[-65:-5])), 1) if len(c_tw) >= 65 else ma60
+    ma60_slope_5d = round(ma60 - ma60_prev5, 1)
+    ma60_deduct_10d = round(float(np.mean(c_tw[-60:-50])), 1) if len(c_tw) >= 60 else ma60
+    ma60_deduct_bull = bool((ma60 >= ma60_prev1 and ma60_slope_5d >= 0) or (twii_now > ma60_deduct_10d and ma60 >= ma60_prev1))
+    ma60_slope_txt = f"{'↗翻揚助漲' if ma60_deduct_bull else '↘下彎蓋壓'} (5日斜率{ma60_slope_5d:+,.0f}點・未來10日扣抵均價{ma60_deduct_10d:,.0f})"
+
+    s_c = pd.Series(c_tw)
+    ma60_ser = s_c.rolling(60).mean().values
+    ma120_ser = s_c.rolling(120).mean().values
+    consec_above_60_120 = 0
+    for i in range(len(c_tw) - 1, max(119, len(c_tw) - 30), -1):
+        if pd.notna(ma60_ser[i]) and pd.notna(ma120_ser[i]) and c_tw[i] >= ma60_ser[i] and c_tw[i] >= ma120_ser[i]:
+            consec_above_60_120 += 1
+        else:
+            break
+
+    # 1. 短空 vs. 長空分流
+    if consec_above_60_120 >= 3 and ma60_deduct_bull and w_macd["bull"]:
+        bear_split = "🟢多頭主升結構"
+    elif (twii_now < ma60) and (w_macd["osc"] < 0) and (twii_30d_dd_pct >= 12.0 or (not ma60_deduct_bull) or twii_now < ma120):
+        bear_split = "🔴長空主跌"
+    else:
+        bear_split = "🟡短空修正"
+
+    # 2. 點 1 底部 K 棒自動辨識
+    o0, h0, l0, c0 = float(o_tw[-1]), float(h_tw[-1]), float(l_tw[-1]), float(c_tw[-1])
+    day_rng = max(0.01, h0 - l0)
+    close_pos_pct = round(((c0 - l0) / day_rng) * 100.0, 1)
+    body = max(1.0, abs(c0 - o0))
+    lower_sh = max(0.0, min(c0, o0) - l0)
+    upper_sh = max(0.0, h0 - max(c0, o0))
+    lower_sh_ratio = round(lower_sh / body, 2)
+    vol_ratio_use = round(val_ratio_est if val_ratio_est > 0 else float(bottom_4track.get("vol_ratio", 1.0)), 2)
+    is_vol_valid = bool((vol_ratio_use >= 1.15) or val_gt_prev)
+    near_low_20d = bool(len(l_tw) >= 20 and l0 <= float(np.min(l_tw[-20:])) * 1.04)
+
+    is_point1_valid = False
+    if close_pos_pct < 50.0 and upper_sh > lower_sh:
+        kbar_label = "⚠️【長上影反例(振幅<50%)】"
+    elif lower_sh_ratio >= 1.5 and close_pos_pct >= 65.0 and is_vol_valid:
+        kbar_label = "🔥【帶量長下影沖天炮(下影>=1.5x且振幅>=65%)】"
+        is_point1_valid = True
+    elif c0 > o0 and close_pos_pct >= 70.0 and is_vol_valid:
+        kbar_label = "🚀【帶量實體長紅(振幅>=70%)】"
+        is_point1_valid = True
+    elif near_low_20d and abs(c0 - o0) <= day_rng * 0.18:
+        kbar_label = "🟡【相對低點十字線】"
+        is_point1_valid = True
+    else:
+        kbar_label = "➖【一般震盪K棒（非典型點1訊號）】"
+
+    # 3. 四階段狀態總結（嚴格對齊盾劍飛輪 v1.0 規則）
+    bias_20_abs = abs((twii_now - ma20) / max(1.0, ma20) * 100.0)
+    ma20_prev5 = float(np.mean(c_tw[-25:-5])) if len(c_tw) >= 25 else ma20
+    ma20_flat = abs((ma20 - ma20_prev5) / max(1.0, ma20_prev5) * 100.0) <= 1.8
+
+    if consec_above_60_120 >= 3 and ma60_deduct_bull and w_macd["bull"]:
+        stage_code = "STAGE_4"
+        stage_label = "🟢階段四真多頭"
+        stage_action = "站穩60&120MA連3日＋60MA扣抵翻揚＋週MACD偏多全達標！全面開放 R4＋R5 順勢攻堅與點 2 突破加碼。"
+    elif (twii_now >= ma20) and (twii_consec_above_ma10 >= 5) and (bias_20_abs <= 4.5 or ma20_flat):
+        stage_code = "STAGE_3"
+        stage_label = "🟡階段三橫向盤整"
+        stage_action = "大盤進入箱型築底換手期：嚴控追高，優先佈局 R4 權值龍頭與高毛利新穀倉 1，靜待站穩 60/120MA 轉入階段四。"
+    elif (twii_now >= ma5) and ((twii_now >= ma10) or (d_macd["osc"] > d_macd["osc_prev"])):
+        stage_code = "STAGE_2"
+        stage_label = "🟠階段二短多反彈"
+        stage_action = "短多反彈修復期（未脫長空/季線反壓）：僅限 R4 權值龍頭超跌低接或既有多單沿 5/10MA 防守，嚴禁追高 R5 中小型股！"
+    elif is_point1_valid:
+        stage_code = "STAGE_1_PLUS"
+        stage_label = "🔴⁺點1偵察兵"
+        stage_action = "低檔出現點 1 止跌 K 棒訊號！僅允許極小額偵察試單或靜待次日不破低確認轉入階段二，禁重倉攤平。"
+    else:
+        stage_code = "STAGE_1"
+        stage_label = "🔴階段一下降軌道"
+        stage_action = "下降軌道空方控盤！嚴禁接刀與追買，資金停泊水庫三(00985B/00933B)領息並靜待點 1 止跌 K 棒出現。"
+
+    stage4_chk = f"站穩60&120MA({consec_above_60_120}/3日)｜60MA扣抵({'✅翻揚' if ma60_deduct_bull else '❌未翻揚'})｜週MACD({'✅偏多' if w_macd['bull'] else '❌偏空'})"
+
+    return {
+        "bear_split": bear_split,
+        "w_macd": w_macd,
+        "d_macd": d_macd,
+        "ma60_slope_5d": ma60_slope_5d,
+        "ma60_deduct_10d": ma60_deduct_10d,
+        "ma60_deduct_bull": ma60_deduct_bull,
+        "ma60_slope_txt": ma60_slope_txt,
+        "consec_above_60_120": consec_above_60_120,
+        "close_pos_pct": close_pos_pct,
+        "lower_sh_ratio": lower_sh_ratio,
+        "vol_ratio_use": vol_ratio_use,
+        "kbar_label": kbar_label,
+        "is_point1_valid": is_point1_valid,
+        "stage_code": stage_code,
+        "stage_label": stage_label,
+        "stage_action": stage_action,
+        "stage4_chk": stage4_chk
+    }
+
 def detect_4track_bottom_signals(
     o_arr, h_arr, l_arr, c_arr, v_arr,
     limit_up_cnt: int, adv_ratio_pct: float,
     vol_mult_use: float = 1.0, fmtqik_val_ratio: float = 0.0,
     breadth_is_stale: bool = False, val_gt_prev: bool = False
 ) -> dict:
-    """v65.5.1 修正：2b 與 FTD 納入證交所官方／預估成交額大於昨日 (val_gt_prev)，解決 Yahoo 盤後未補量時漏判"""
+    """2b 與 FTD 納入證交所官方／預估成交額大於昨日 (val_gt_prev)，解決 Yahoo 盤後未補量時漏判"""
     out = {"passed": False, "track_hit": "未觸發", "detail": "尚無底部反轉確認型態", "precursor": "", "vol_ratio": 1.0, "sh_ratio": 0.0}
     try:
         if len(c_arr) < 22: return out
@@ -289,7 +469,7 @@ def compute_dynamic_market_forecast(
     return {"mode_label": mode_label, "probs": {"base": p_base, "bull": p_bull, "bear": p_bear}, "paths": {"base": path_base, "bull": path_bull, "bear": path_bear}, "events_on_axis": ev_marks, "table_rows": table_rows}
 
 # ==========================================
-# 2. Layer 1 秒開主流程（v65.5.1：補齊 val_prev_yi 與落底軌 ② 較昨量增比對）
+# 2. Layer 1 秒開主流程（v66.0：嵌入盾劍飛輪戰場雷達）
 # ==========================================
 @st.cache_data(ttl=600, show_spinner=False)
 def download_fleet_history():
@@ -399,6 +579,14 @@ def fetch_and_analyze_fleet_fast():
     est_short_cost, target_cover_1, target_cover_2 = round(twii_now * 1.05, 0), round(twii_now * 1.01, 0), round(twii_now * 0.97, 0)
     hist_dates, hist_closes = [], []
     bottom_4track = {"passed": False, "track_hit": "未觸發", "detail": "待計算", "precursor": "", "vol_ratio": 1.0, "sh_ratio": 0.0}
+    shield_sword = {
+        "bear_split": "🟡短空修正", "w_macd": {"dif": 0, "macd": 0, "osc": 0, "dir_txt": "待算", "bull": False},
+        "d_macd": {"dif": 0, "macd": 0, "osc": 0, "dir_txt": "待算", "bull": False},
+        "ma60_slope_5d": 0.0, "ma60_deduct_10d": twii_now, "ma60_deduct_bull": False, "ma60_slope_txt": "待算",
+        "consec_above_60_120": 0, "close_pos_pct": 50.0, "lower_sh_ratio": 0.0, "vol_ratio_use": 1.0,
+        "kbar_label": "➖【待計算】", "is_point1_valid": False,
+        "stage_code": "STAGE_1", "stage_label": "🔴階段一下降軌道", "stage_action": "資料載入中", "stage4_chk": ""
+    }
 
     etf_metrics = {
         "00400A": {"p": 11.05, "ma10": 11.50, "ma20": 12.10, "exit_t1": 11.35, "exit_t2": 12.05, "div_latest": 0.06, "div_ttm": 0.60, "is_live": False},
@@ -535,6 +723,13 @@ def fetch_and_analyze_fleet_fast():
                     val_gt_prev=val_gt_prev
                 )
 
+                # v66.0：計算盾劍飛輪戰場雷達
+                shield_sword = compute_shield_sword_radar(
+                    df_twii, o_tw, h_tw, l_tw, c_tw, twii_now, twii_date_iso,
+                    ma5, ma10, ma20, ma60, ma120, twii_30d_dd_pct, twii_consec_above_ma10,
+                    val_ratio_est, val_gt_prev, bottom_4track
+                )
+
             if "^GSPC" in data:
                 c_sp = data["^GSPC"]["Close"].dropna().values.astype(float)
                 if len(c_sp) >= 200: sp500_below_ma200 = bool(float(c_sp[-1]) < float(np.mean(c_sp[-200:])))
@@ -640,12 +835,13 @@ def fetch_and_analyze_fleet_fast():
         "twii_consec_above_ma10": twii_consec_above_ma10,
         "sp500_below_ma200": sp500_below_ma200, "sox_dd_pct": sox_dd_pct, "sox_ma240": sox_ma240,
         "breadth": breadth, "sector_struct": sector_struct, "bottom_4track": bottom_4track,
+        "shield_sword": shield_sword,
         "twii_date_iso": twii_date_iso, "date_str": date_str, "quote_src": quote_src, "vol_note": vol_note,
         "deriv": deriv, "etf_metrics": etf_metrics, "bond_nav": bond_nav, "rt_quotes": rt_quotes, "fast_prices": fast_prices
     }
 
 # ==========================================
-# 3. 真實當沖率、個股資券借、投信5日/連買賣、三率與按需個股掃描
+# 3. 真實當沖率、近 10 日借券賣出趨勢、個股資券借、投信5日/連買賣與按需個股掃描
 # ==========================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_active_cb_codes():
@@ -706,28 +902,94 @@ def fetch_day_trade_shares_batch() -> tuple[dict, str]:
     return dt_shares, dt_note
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_twse_sbl_map() -> tuple[dict, str]:
-    headers, sbl_map, sbl_date, now_tw = {"User-Agent": "Mozilla/5.0"}, {}, "", get_tw_now()
-    for d_back in range(0, 5):
+def fetch_twse_sbl_10d_trend() -> tuple[dict, str]:
+    """v66.0 新增：併發抓取近 10 個交易日 TWSE TWT93U 借券賣出餘額，計算 10 日增減與連減天數（對接階段四點 2 檢核）"""
+    headers, now_tw = {"User-Agent": "Mozilla/5.0"}, get_tw_now()
+    cand_dates = []
+    for d_back in range(0, 24):
         chk_dt = now_tw - datetime.timedelta(days=d_back)
-        if chk_dt.weekday() >= 5: continue
-        ymd = chk_dt.strftime("%Y%m%d")
+        if chk_dt.weekday() < 5:
+            cand_dates.append((chk_dt.strftime("%Y%m%d"), chk_dt.strftime("%Y-%m-%d")))
+        if len(cand_dates) >= 13:
+            break
+
+    def _fetch_one_day(ymd_iso):
+        ymd, iso = ymd_iso
         try:
             r = requests.get(f"https://www.twse.com.tw/rwd/zh/marginTrading/TWT93U?date={ymd}&response=json", headers=headers, timeout=6, verify=False)
             if r.status_code == 200:
                 j = r.json()
                 rows = j.get("data", []) or next((tb.get("data", []) for tb in j.get("tables", []) if len(tb.get("data", [])) > 100), [])
                 if len(rows) > 100:
+                    day_map = {}
                     for row in rows:
                         if len(row) >= 13 and len(str(row[0]).strip()) == 4 and str(row[0]).strip().isdigit():
                             try:
-                                prev_sh, cur_sh = float(str(row[8]).replace(",", "").strip() or 0), float(str(row[12]).replace(",", "").strip() or 0)
-                                sbl_map[str(row[0]).strip()] = {"sbl_bal": int(round(cur_sh / 1000.0)), "sbl_chg": int(round((cur_sh - prev_sh) / 1000.0))}
-                            except Exception: pass
-                    if len(sbl_map) > 100: sbl_date = chk_dt.strftime("%Y-%m-%d"); break
+                                prev_sh = float(str(row[8]).replace(",", "").strip() or 0)
+                                cur_sh = float(str(row[12]).replace(",", "").strip() or 0)
+                                day_map[str(row[0]).strip()] = (int(round(cur_sh / 1000.0)), int(round((cur_sh - prev_sh) / 1000.0)))
+                            except Exception:
+                                pass
+                    if len(day_map) > 100:
+                        return iso, day_map
         except Exception:
-            continue
-    return sbl_map, sbl_date
+            pass
+        return None
+
+    daily_snaps = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for fut in as_completed([ex.submit(_fetch_one_day, di) for di in cand_dates]):
+            res_d = fut.result()
+            if res_d:
+                daily_snaps.append(res_d)
+
+    if not daily_snaps:
+        return {}, ""
+
+    daily_snaps.sort(key=lambda x: x[0])
+    daily_snaps = daily_snaps[-10:]
+    latest_date = daily_snaps[-1][0]
+    latest_map = daily_snaps[-1][1]
+
+    out = {}
+    for code, (cur_bal, cur_chg) in latest_map.items():
+        series = [dm[code][0] for _, dm in daily_snaps if code in dm]
+        if len(series) >= 2:
+            chg_10d = series[-1] - series[0]
+            consec_dec = 0
+            for i in range(len(series) - 1, 0, -1):
+                if series[i] < series[i - 1]:
+                    consec_dec += 1
+                else:
+                    break
+            consec_inc = 0
+            for i in range(len(series) - 1, 0, -1):
+                if series[i] > series[i - 1]:
+                    consec_inc += 1
+                else:
+                    break
+            if consec_dec >= 3:
+                tr_str = f"近{len(series)}日借券賣{chg_10d:+,}張(連減{consec_dec}日 ✅點2回補)"
+            elif consec_dec > 0:
+                tr_str = f"近{len(series)}日借券賣{chg_10d:+,}張(連減{consec_dec}日)"
+            elif consec_inc >= 3:
+                tr_str = f"近{len(series)}日借券賣{chg_10d:+,}張(連增{consec_inc}日 ⚠️空方壓盤)"
+            elif consec_inc > 0:
+                tr_str = f"近{len(series)}日借券賣{chg_10d:+,}張(連增{consec_inc}日)"
+            else:
+                tr_str = f"近{len(series)}日借券賣{chg_10d:+,}張(持平)"
+        else:
+            chg_10d, consec_dec, consec_inc = cur_chg, (1 if cur_chg < 0 else 0), (1 if cur_chg > 0 else 0)
+            tr_str = f"單日借券賣{cur_chg:+,}張"
+
+        out[code] = {
+            "sbl_bal": cur_bal, "sbl_chg": cur_chg, "sbl_10d_chg": chg_10d,
+            "consec_dec": consec_dec, "consec_inc": consec_inc, "trend_str": tr_str
+        }
+    return out, latest_date
+
+def fetch_twse_sbl_map() -> tuple[dict, str]:
+    return fetch_twse_sbl_10d_trend()
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_sitc_5d_and_consec_batch(codes_tuple: tuple) -> dict:
@@ -768,11 +1030,13 @@ def fetch_sitc_5d_and_consec_batch(codes_tuple: tuple) -> dict:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_stock_margin_short_sbl_batch(codes_tuple: tuple) -> dict:
-    sbl_map, sbl_date = fetch_twse_sbl_map()
+    sbl_map, sbl_date = fetch_twse_sbl_10d_trend()
     sitc_map = fetch_sitc_5d_and_consec_batch(codes_tuple)
     start_d, out = (get_tw_now() - datetime.timedelta(days=14)).strftime("%Y-%m-%d"), {}
     def _one(code):
-        info = {"margin_str": "N/A (請聯網補查)", "exact_dt_str": "", "sitc_5d_str": (sitc_map.get(code) or {}).get("str", "")}
+        sbl_info = sbl_map.get(code)
+        sbl_10d_s = sbl_info["trend_str"] if sbl_info else "上櫃/無資料(交由淘金客聯網補查)"
+        info = {"margin_str": "N/A (請聯網補查)", "exact_dt_str": "", "sitc_5d_str": (sitc_map.get(code) or {}).get("str", ""), "sbl_10d_str": sbl_10d_s}
         m_part, m_date = "", ""
         try:
             r_m = requests.get(f"https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockMarginPurchaseShortSale&data_id={code}&start_date={start_d}", timeout=4.0, verify=False)
@@ -785,8 +1049,7 @@ def fetch_stock_margin_short_sbl_batch(codes_tuple: tuple) -> dict:
                 m_part = f"融資{mb:,}張({mb - mp:+,}) / 融券{sb:,}張({sb - sp:+,}・券資比{s_ratio:.1f}%)"
         except Exception:
             pass
-        sbl_info = sbl_map.get(code)
-        sbl_part = f" / 借券賣出餘額{sbl_info['sbl_bal']:,}張({sbl_info['sbl_chg']:+,})" if sbl_info else " / 借券賣出:N/A"
+        sbl_part = f" / 借券賣出餘額{sbl_info['sbl_bal']:,}張({sbl_info['sbl_chg']:+,}・{sbl_info['trend_str']})" if sbl_info else " / 借券賣出:N/A"
         d_tag = m_date or sbl_date
         if m_part: info["margin_str"] = f"{m_part}{sbl_part}" + (f" [{d_tag}]" if d_tag else "")
         elif sbl_info: info["margin_str"] = f"融資券:N/A{sbl_part}" + (f" [{sbl_date}]" if sbl_date else "")
@@ -1087,6 +1350,7 @@ def fetch_ondemand_stocks_detail(codes_tuple: tuple, twii_20d_ret: float, macro_
     if not codes: return {}
     price_dict, tdcc_dict, rev_dict = fetch_full_market_enrichment()
     fin_3rates_all = fetch_official_3rates_and_cum_eps()
+    sbl_10d_map, _ = fetch_twse_sbl_10d_trend()
     disp_map, notice_set, exdiv_map, conf_map, cb_set = fetch_twse_disposition_codes(), fetch_twse_notice_codes(), fetch_twse_exdiv_soon(5), fetch_upcoming_investor_conferences(7), fetch_active_cb_codes()
     vol_mult, _ = get_volume_multiplier()
     now_tw = get_tw_now()
@@ -1166,9 +1430,16 @@ def fetch_ondemand_stocks_detail(codes_tuple: tuple, twii_20d_ret: float, macro_
             est_e, pe_d, ep_in, ep_tg, v_diag = compute_eps_valuation(code, curr_p, sector, yoy_v, cum_v, pe_o, iron_p)
             risk_parts = [disp_map.get(code, ""), "👀注意股" if code in notice_set else "", f"📅{exdiv_map[code]}" if code in exdiv_map else "", conf_map.get(code, ""), f"⚠️反轉股控倉(上限10%・20D{chg_20d:+.1f}%)" if is_rev else ""]
             risk_str = " ".join([x for x in risk_parts if x]).strip() or "✅正常無處置/近期法說除息"
+
+            # v66.0 新增欄位
+            r_tier = classify_r4_r5_tier(code)
+            ma_pos_short, ma_def_full = build_ma_defense_tag(curr_p, ma5, ma10, ma20)
+            sbl_10d_str = sbl_10d_map.get(code, {}).get("trend_str", "上櫃/待補查")
+
             out[code] = {
-                "代碼": code, "股名": name, "市場別": mkt_lbl, "_raw_name": name, "_mkt": mkt_code, "族群": sector,
+                "代碼": code, "股名": name, "風險分級": r_tier, "市場別": mkt_lbl, "_raw_name": name, "_mkt": mkt_code, "族群": sector,
                 "三率(毛/營/淨)": rates_str, "穀倉賽道與防墊料": g_tag, "現價": curr_p, "今日%": chg_1d, "3日%": chg_3d,
+                "5/10/20MA防守": ma_def_full, "借券10日趨勢": sbl_10d_str,
                 "短線屬性": f"按需快檢｜{g_short}", "_pattern_tag": f"按需快檢｜{g_short}",
                 "DMI方向雙檢": dmi_str, "日J值": sj, "20MA扣抵": deduct_20ma_str, "BIAS10": b10_s, "BIAS20": b20_s,
                 "5MA量比": vol_ratio, "上影線%": up_sh_p, "收盤位階": cp_s, "當沖率": p_meta.get("day_trade_str", "N/A"),
@@ -1179,7 +1450,8 @@ def fetch_ondemand_stocks_detail(codes_tuple: tuple, twii_20d_ret: float, macro_
                 "昨日量比": yod_ratio, "預估量(張)": est_vol, "天花板(反壓)": ceil_p, "月線承接": ma20, "鋼鐵防線": iron_p, "極限停損": stop_p,
                 "單月營收YoY": f"{yoy_v:+.1f}%" if yoy_v is not None else "待公告", "累計年營收YoY": f"{cum_v:+.1f}%" if cum_v is not None else "待公告",
                 "_cb": ("🔥含CB可轉債" if code in cb_set else "➖"), "_ma5": ma5, "_ma10": ma10, "_ma20": ma20, "_ma60": ma60, "_ma120": ma120, "_ma240": ma240,
-                "_w_ma10": w_ma10, "_m_ma5": m_ma5, "_chg_20d": chg_20d, "_is_reversal": is_rev, "_risk_alert": risk_str
+                "_w_ma10": w_ma10, "_m_ma5": m_ma5, "_ma_pos_short": ma_pos_short, "_sbl_10d_str": sbl_10d_str,
+                "_chg_20d": chg_20d, "_is_reversal": is_rev, "_risk_alert": risk_str
             }
         except Exception: continue
     return out
@@ -1192,6 +1464,7 @@ def download_historical_klines(yf_tickers_tuple):
 def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool):
     price_dict, tdcc_dict, rev_dict = fetch_full_market_enrichment()
     fin_3rates_all = fetch_official_3rates_and_cum_eps()
+    sbl_10d_map, _ = fetch_twse_sbl_10d_trend()
     msci_data = fetch_dynamic_msci_data(len(price_dict))
     notice_set, exdiv_map, conf_map, cb_set = fetch_twse_notice_codes(), fetch_twse_exdiv_soon(5), fetch_upcoming_investor_conferences(7), fetch_active_cb_codes()
     vol_mult, vol_note = get_volume_multiplier()
@@ -1317,9 +1590,14 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
             risk_parts = [disp_map.get(code, ""), "👀注意股" if code in notice_set else "", f"📅{exdiv_map[code]}" if code in exdiv_map else "", conf_tag, f"⚠️反轉股控倉(上限10%・20D{chg_20d:+.1f}%)" if is_rev else ""]
             risk_str = " ".join([x for x in risk_parts if x]).strip() or "✅正常無處置/近期法說除息"
 
+            # v66.0 新增：R4/R5 分級、5/10/20MA 防守口訣與近 10 日借券賣出趨勢
+            r_tier = classify_r4_r5_tier(code)
+            ma_pos_short, ma_def_full = build_ma_defense_tag(curr_p, ma5, ma10, ma20)
+            sbl_10d_str = sbl_10d_map.get(code, {}).get("trend_str", "上櫃/待補查")
+
             row_base = {
-                "代碼": code, "股名": f"{name}{risk_badges}", "市場別": mkt_lbl, "族群": sector, "三率(毛/營/淨)": rates_str,
-                "穀倉賽道與防墊料": g_tag, "現價": curr_p, "今日%": chg_1d, "3日%": chg_3d, "短線屬性": st_tag,
+                "代碼": code, "股名": f"{name}{risk_badges}", "風險分級": r_tier, "市場別": mkt_lbl, "族群": sector, "三率(毛/營/淨)": rates_str,
+                "穀倉賽道與防墊料": g_tag, "現價": curr_p, "今日%": chg_1d, "3日%": chg_3d, "5/10/20MA防守": ma_def_full, "借券10日趨勢": sbl_10d_str, "短線屬性": st_tag,
                 "DMI方向雙檢": dmi_str, "日J值": sj, "20MA扣抵": deduct_20ma_str, "BIAS10": b10_s, "BIAS20": b20_s, "5MA量比": vol_ratio, "上影線%": up_sh_p, "收盤位階": cp_s, "當沖率": dt_s,
                 "OBV趨勢": obv_t, "RS20D%": rs20_s, "PR強弱/毛利": "待算", "大戶400/千張": tdcc_s, "ATR%波動尺": atr_s, "法人動向": format_inst_chip_tag(fl, sl), "外資買賣(張)": fl, "投信買賣(張)": sl,
                 "預估EPS(元)": est_e, "本益比(PE)": pe_d, "💎EPS合理切入價": ep_in, "🎯EPS目標價": ep_tg, "估值診斷": v_diag,
@@ -1328,6 +1606,7 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
             all_det[code] = {
                 **row_base, "_raw_name": name, "_mkt": mkt_code, "_cb": ("🔥含CB可轉債" if code in cb_set else "➖"),
                 "_ma5": ma5, "_ma10": ma10, "_ma20": ma20, "_ma60": ma60, "_ma120": ma120, "_ma240": ma240, "_w_ma10": w_ma10, "_m_ma5": m_ma5,
+                "_ma_pos_short": ma_pos_short, "_sbl_10d_str": sbl_10d_str,
                 "_atr_num": float(atr_pct) if pd.notna(atr_pct) else np.nan,
                 "_chg_5d": chg_5d, "_chg_20d": chg_20d, "_is_reversal": is_rev,
                 "_inst_date": i_dt, "_pattern_tag": st_tag, "_inst_sum": inst_sum_str, "_risk_alert": risk_str
