@@ -73,7 +73,7 @@ def _get_shield_sword_safe(fleet: dict) -> dict:
     }
 
 # ==========================================
-# v66.0 新增：盾劍飛輪 v1.0 戰場雷達 HTML 卡片
+# 盾劍飛輪 v1.0 戰場雷達 HTML 卡片
 # ==========================================
 def build_shield_sword_radar_html(fleet: dict) -> str:
     ss = _get_shield_sword_safe(fleet)
@@ -1039,7 +1039,7 @@ def build_market_panorama_package_v244(
     fx_stopped_dep: bool, portfolio_summary: dict = None, include_portfolio: bool = True,
     bond_sentinels: dict = None, news_items: list[dict] = None, top20_dna: dict = None
 ) -> str:
-    """🌍 按鈕 0（v66.0）：內嵌盾劍飛輪 v1.0 戰場雷達（四階段＋週日MACD＋60MA扣抵＋點1底部K棒辨識）"""
+    """🌍 按鈕 0：內嵌盾劍飛輪 v1.0 戰場雷達（四階段＋週日MACD＋60MA扣抵＋點1底部K棒辨識）"""
     today_iso = get_tw_now().strftime("%Y-%m-%d")
     is_intraday_live = bool(fleet.get("is_intraday_live", False))
     ss = _get_shield_sword_safe(fleet)
@@ -1192,7 +1192,7 @@ def _resolve_day_trade(code: str, raw_dt: str, margin_sbl_map: dict = None) -> s
     return "N/A(請聯網補查)"
 
 def build_mode_a_guard_package_v244(codes: list[str], source_label: str, batch_label: str, all_details: dict, outpost_line: str, now_str: str, live_tdcc_map: dict, margin_sbl_map: dict = None) -> str:
-    """🛡️ 模式 A（v66.0）：新增 R4/R5 風險分級、5/10/20MA 具體價位與防守口訣、近 10 日借券賣出趨勢"""
+    """🛡️ 模式 A（v66.1）：新增 🎯 10MA 狙擊回測價、R4/R5 分級、5/10/20MA 防守與近 10 日借券賣出趨勢"""
     valid_codes = [c for c in codes[:6] if c in all_details]
     lines = [
         f"【淘金客 v25.1・盾劍飛輪 v1.0｜模式A 守門員快篩批次包（來源：{source_label}｜{batch_label}｜實附 {len(valid_codes)} 檔，核對無漏檔）】({now_str})",
@@ -1206,17 +1206,18 @@ def build_mode_a_guard_package_v244(codes: list[str], source_label: str, batch_l
         mkt_s = r.get("市場別", "(上市)" if r.get("_mkt", "TW") == "TW" else "(上櫃) ⚠️上櫃流動性控倉")
         r_tier = r.get("風險分級", "R5中小型")
         ma_def = r.get("5/10/20MA防守", f"5MA:{r.get('_ma5','N/A')}/10MA:{r.get('_ma10','N/A')}/20MA:{r.get('_ma20','N/A')}")
+        sniper_10ma = r.get("10MA狙擊回測價", "N/A")
         sbl_10d = (margin_sbl_map or {}).get(c, {}).get("sbl_10d_str") or r.get("借券10日趨勢", "N/A")
         rates_s = r.get("三率(毛/營/淨)", "N/A")
         pr_s = r.get("PR強弱/毛利", "N/A")
         sitc_5d = (margin_sbl_map or {}).get(c, {}).get("sitc_5d_str", "")
         inst_txt = r.get("_inst_sum", r["法人動向"]) + (f"・{sitc_5d}" if sitc_5d else "")
         lines.append(
-            f"{idx}. {c} {r['_raw_name']} {mkt_s} 【{r_tier}】 [{r.get('_risk_alert', '正常')}] | {r['現價']}({r['今日%']:+.2f}%/3日{r['3日%']:+.2f}%) | 防守:{ma_def} | 借券10日:{sbl_10d} | 三率:{rates_s} | PR:{pr_s} | 型態:{r.get('_pattern_tag', r['短線屬性'])} | "
+            f"{idx}. {c} {r['_raw_name']} {mkt_s} 【{r_tier}】 [{r.get('_risk_alert', '正常')}] | {r['現價']}({r['今日%']:+.2f}%/3日{r['3日%']:+.2f}%) | 防守:{ma_def} | 10MA狙擊:{sniper_10ma} | 借券10日:{sbl_10d} | 三率:{rates_s} | PR:{pr_s} | 型態:{r.get('_pattern_tag', r['短線屬性'])} | "
             f"DMI:{r['DMI方向雙檢']} J={r['日J值']} | 20MA扣抵:{r.get('20MA扣抵', 'N/A')} | BIAS10={r['BIAS10']} | 量比{r['5MA量比']}x/上影{up_sh}/位階{r['收盤位階']}/當沖{dt_show} | "
             f"OBV:{r['OBV趨勢']}/RS20D:{r['RS20D%']}/法人:{inst_txt}/大戶:{_format_tdcc(r, live_tdcc_map)} | ATR%={r['ATR%波動尺']} | 月營收YoY={r['單月營收YoY']}"
         )
-    lines.append(f"[批次結尾核對：實附 {len(valid_codes)} 檔完畢] ➔ 請執行【淘金客 v25.1・盾劍飛輪 模式A 守門員快篩】：先對照大盤四階段與 R4/R5 權限，直接引用 App 三率/PR/5-10-20MA防守/借券10日趨勢，集中聯網補查六大死因並點名進模式B之 Top 1～2！")
+    lines.append(f"[批次結尾核對：實附 {len(valid_codes)} 檔完畢] ➔ 請執行【淘金客 v25.1・盾劍飛輪 模式A 守門員快篩】：先對照大盤四階段與 R4/R5 權限，直接引用 App 三率/PR/5-10-20MA防守/10MA狙擊價/借券10日趨勢，集中聯網補查六大死因並點名進模式B之 Top 1～2！")
     return "\n".join(lines)
 
 def build_mode_b_deep_package_v244(
@@ -1224,7 +1225,7 @@ def build_mode_b_deep_package_v244(
     live_tdcc_map: dict, holding_notes: dict, is_yellow_red: bool,
     margin_sbl_map: dict = None, pair_swap_note: str = "", max_loss_ntd: float = 15000.0, twd_cash_wan: float = 50.64
 ) -> str:
-    """🏆 模式 B（v66.0）：內嵌 R4/R5 分級、5/10/20MA 防守口訣、近 10 日借券賣出連減趨勢與現金/ATR 控倉"""
+    """🏆 模式 B（v66.1）：內嵌 🎯 10MA 狙擊回測價、R4/R5 分級、5/10/20MA 防守口訣、近 10 日借券賣出連減趨勢與現金/ATR 控倉"""
     target_codes = codes[:5]
     pe_note = "【黃/紅燈殺估值期：嚴審產業P/E天花板】" if is_yellow_red else ""
     mode_title = f"決選 PK 比賽深檢戰情包（共 {len(target_codes)} 檔同場競技" if len(target_codes) >= 2 else "單股深度健檢戰情包（1 檔"
@@ -1244,8 +1245,9 @@ def build_mode_b_deep_package_v244(
                 mkt_s = r.get("市場別", "(上市)" if r.get("_mkt", "TW") == "TW" else "(上櫃)")
                 r_tier = r.get("風險分級", "R5中小型")
                 ma_pos_s = r.get("_ma_pos_short", "")
+                sniper_10ma = r.get("10MA狙擊回測價", "N/A")
                 sitc_5d = (margin_sbl_map or {}).get(c, {}).get("sitc_5d_str", "")
-                lines.append(f"PK{idx}. {c} {r['_raw_name']} {mkt_s} 【{r_tier}】 | 現價{r['現價']}({r['今日%']:+.2f}%) | 防守:{ma_pos_s} | 三率:{r.get('三率(毛/營/淨)','N/A')} | PR:{r.get('PR強弱/毛利','N/A')} | DMI:{r['DMI方向雙檢']} | 當沖:{dt_show} | 法人:{r.get('_inst_sum', r['法人動向'])}{('・'+sitc_5d) if sitc_5d else ''} | PE:{pe_s}")
+                lines.append(f"PK{idx}. {c} {r['_raw_name']} {mkt_s} 【{r_tier}】 | 現價{r['現價']}({r['今日%']:+.2f}%) | 防守:{ma_pos_s} | 10MA狙擊:{sniper_10ma} | 三率:{r.get('三率(毛/營/淨)','N/A')} | PR:{r.get('PR強弱/毛利','N/A')} | DMI:{r['DMI方向雙檢']} | 當沖:{dt_show} | 法人:{r.get('_inst_sum', r['法人動向'])}{('・'+sitc_5d) if sitc_5d else ''} | PE:{pe_s}")
             else:
                 p_inf = price_dict_all.get(c, {})
                 lines.append(f"PK{idx}. {c} {p_inf.get('name', c)} | 現價{p_inf.get('close', 'N/A')}({p_inf.get('chg_pct', 0):+.2f}%)")
@@ -1264,6 +1266,7 @@ def build_mode_b_deep_package_v244(
             mkt_s = r.get("市場別", "(上市)" if mkt == "TW" else "(上櫃) ⚠️上櫃流動性控倉")
             r_tier = r.get("風險分級", "R5中小型")
             ma_def = r.get("5/10/20MA防守", f"5MA:{r.get('_ma5','N/A')}/10MA:{r.get('_ma10','N/A')}/20MA:{r.get('_ma20','N/A')}")
+            sniper_10ma = r.get("10MA狙擊回測價", "N/A")
             anti_trap = fetch_single_stock_anti_trap(c, mkt)
             r_trend = f" [{anti_trap['rates_trend']}]" if anti_trap.get("rates_trend") else ""
             up_sh = f"{r['上影線%']:.1f}%" if pd.notna(r.get("上影線%")) else "N/A"
@@ -1307,6 +1310,7 @@ def build_mode_b_deep_package_v244(
                 f"• 持倉帳務與排雷：{hold_s} ｜ 排雷/法說/控倉：{r.get('_risk_alert', '待查')}",
                 f"• 報價與賽道：現價={r['現價']}({r['今日%']:+.2f}% / 3日{r['3日%']:+.2f}%) | PR={r.get('PR強弱/毛利','N/A')} | 型態={r.get('_pattern_tag', r['短線屬性'])} | 穀倉={r['穀倉賽道與防墊料']} | CB={r.get('_cb', '➖')}",
                 f"• 均線防守口訣：{ma_def}",
+                f"• 🎯 10MA狙擊回測價：{sniper_10ma}",
                 f"• 財報三率與防墊料：三率(毛/營/淨)={r.get('三率(毛/營/淨)','N/A')}{r_trend} | 季報防墊料={anti_trap.get('note', 'N/A')}",
                 f"• 完整均線與城堡：5MA={r['_ma5']} / 10MA={r['_ma10']} / 20MA={r['_ma20']}({r.get('20MA扣抵', 'N/A')}) / 60MA={r['_ma60']} / 120MA={r['_ma120']} / 240MA={r['_ma240']} | 點線面:週10MA={r.get('_w_ma10','N/A')} / 月5MA={r.get('_m_ma5','N/A')} | 天花板={r['天花板(反壓)']} / 鋼鐵防線={r['鋼鐵防線']} / 停損={r['極限停損']}",
                 ps_line,
@@ -1329,5 +1333,5 @@ def build_mode_b_deep_package_v244(
             ])
 
     pk_tail = f" ※本次傳入 {len(target_codes)} 檔同場 PK，請於最末段強制附加【決選優先排序表】排出第 1～{len(target_codes)} 順位！" if len(target_codes) >= 2 else ""
-    lines.append(f"[深檢結尾核對：實附 {len(target_codes)} 檔完畢] ➔ 請執行【淘金客 v25.1・盾劍飛輪 模式B 模組 20 雙核深檢】（各支柱先結論後說明）：對照 R4/R5 分級、5/10/20MA 防守口訣與近 10 日借券賣連減趨勢，並集中聯網補查主動ETF踩踏、法說催化劑與分點家數差！對過關之 Top 1 標的強制附加【⚠️ 反證檢核（Bear Case）】：列出最可能賠錢的 2 個具體反證與無條件認錯失效價位，並對照上方以損定倉建議張數！{pk_tail}")
+    lines.append(f"[深檢結尾核對：實附 {len(target_codes)} 檔完畢] ➔ 請執行【淘金客 v25.1・盾劍飛輪 模式B 模組 20 雙核深檢】（各支柱先結論後說明）：對照 R4/R5 分級、5/10/20MA 防守口訣、10MA 狙擊回測價與近 10 日借券賣連減趨勢，並集中聯網補查主動ETF踩踏、法說催化劑與分點家數差！對過關之 Top 1 標的強制附加【⚠️ 反證檢核（Bear Case）】：列出最可能賠錢的 2 個具體反證與無條件認錯失效價位，並對照上方以損定倉建議張數！{pk_tail}")
     return "\n".join(lines)
