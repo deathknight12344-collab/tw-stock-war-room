@@ -27,7 +27,7 @@ from market_feeds import (
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ==========================================
-# v66.1：R4 權值龍頭成分池、動態分級、5/10/20MA 口訣與 10MA 狙擊回測價工具
+# v66.2：R4 權值龍頭成分池、動態分級、5/10/20MA 口訣與 10MA 狙擊回測價工具
 # ==========================================
 R4_LARGE_CAP_SET = {
     "2330", "2317", "2454", "2308", "3711", "2382", "2303", "2357", "2345", "2383",
@@ -57,7 +57,7 @@ def build_ma_defense_tag(curr_p: float, ma5: float, ma10: float, ma20: float) ->
     return pos, full_str
 
 def build_10ma_sniper_tag(curr_p: float, ma10: float) -> str:
-    """v66.1 新增：計算現價距 10MA 的回測空間與低接狙擊備註"""
+    """計算現價距 10MA 的回測空間與低接狙擊備註"""
     if curr_p <= 0 or ma10 <= 0:
         return "N/A"
     bias10 = ((curr_p - ma10) / ma10) * 100.0
@@ -1004,7 +1004,7 @@ def fetch_twse_sbl_map() -> tuple[dict, str]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_inst_5d_net_batch(codes_tuple: tuple) -> dict:
-    """v66.1 新增：僅對階段二 R4 候選名單（約 5~15 檔）併發驗證近 5 日投信與三大法人合計買賣超"""
+    """僅對階段二 R4 候選名單（約 5~15 檔）併發驗證近 5 日投信與三大法人合計買賣超"""
     start_d = (get_tw_now() - datetime.timedelta(days=18)).strftime("%Y-%m-%d")
     out = {}
 
@@ -1667,7 +1667,6 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
                 "_inst_date": i_dt, "_pattern_tag": st_tag, "_inst_sum": inst_sum_str, "_risk_alert": risk_str
             }
 
-            # v66.1 功能 1（第一階段零耗時濾網）：🎯 階段二專用：R4 龍頭・10MA 回測蓄勢池
             gm_ok_s2 = bool((pd.notna(gm_num) and float(gm_num) >= 20.0) or is_fin)
             dt_ok_s2 = bool((dt_pct_num is None) or (dt_pct_num < 50.0))
             if (
@@ -1721,7 +1720,6 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
                     l_turn.append({"波段總分": max(40, min(115, 82 + g_bon - (10 if is_bear_acc else 0))), "類型與轉機標註": dtg, **row_base})
         except Exception: continue
 
-    # v66.1 功能 1（第二階段籌碼精篩）：僅對倖存候選查近 5 日投信／三大法人買超
     l_stage2_r4 = []
     if stage2_r4_cands:
         inst5_map = fetch_inst_5d_net_batch(tuple(stage2_r4_cands.keys()))
@@ -1784,12 +1782,135 @@ def scan_all_stocks_on_demand(twii_20d_ret: float, macro_withdrawal_alert: bool)
         "sec_recs": sec_recs, "all_details": all_det, "msci_data": msci_data, "price_dict": price_dict, "vol_note": vol_note, "ts": now_tw.strftime("%H:%M:%S")
     }
 
+# ==========================================
+# 4. 上市櫃月營收三軌即時疊加（OpenAPI 基底 ＋ MOPS 雙主機 ＋ FinMind 海外雲端備援）
+# ==========================================
+def _fetch_mops_live_monthly_revenue(roc_y: int, month: int) -> list[dict]:
+    """軌 1 & 2：直連公開資訊觀測站 MOPS 即時月營收表（補齊完整瀏覽器標頭）"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+        "Referer": "https://mopsov.twse.com.tw/mops/web/t21sc04_ifrs"
+    }
+    ym_str = f"{roc_y}{month:02d}"
+    targets = [
+        ("上市", f"sii/t21sc03_{roc_y}_{month}_0.html"),
+        ("上市", f"sii/t21sc03_{roc_y}_{month}_1.html"),
+        ("上櫃", f"otc/t21sc03_{roc_y}_{month}_0.html"),
+        ("上櫃", f"otc/t21sc03_{roc_y}_{month}_1.html"),
+    ]
+    rows_out = []
+
+    def _pull_one(mkt_l, path_s):
+        local_rows = []
+        html_txt = ""
+        for host in ("https://mopsov.twse.com.tw/nas/t21/", "https://mops.twse.com.tw/nas/t21/"):
+            try:
+                r = requests.get(host + path_s, headers=headers, timeout=12, verify=False)
+                if r.status_code == 200 and len(r.content) > 500:
+                    html_txt = r.content.decode("cp950", errors="ignore")
+                    if "公司代號" in html_txt or "<tr" in html_txt.lower():
+                        break
+            except Exception:
+                continue
+        if not html_txt:
+            return local_rows
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html_txt, flags=re.S | re.I):
+            tds = [re.sub(r"<[^>]+>", "", td).replace("&nbsp;", "").strip() for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.S | re.I)]
+            if len(tds) >= 10:
+                c = tds[0].strip()
+                if len(c) == 4 and c.isdigit():
+                    local_rows.append({
+                        "市場": mkt_l, "資料年月": ym_str, "代碼": c, "公司名稱": tds[1].strip(),
+                        "當月營收": tds[2], "月增": tds[5], "年增": tds[6],
+                        "累計營收": tds[7], "累計年增": tds[9],
+                        "備註": tds[10].strip() if len(tds) >= 11 else ""
+                    })
+        return local_rows
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for fut in as_completed([ex.submit(_pull_one, m, p) for m, p in targets]):
+            rows_out.extend(fut.result() or [])
+    return rows_out
+
+def _fetch_finmind_live_monthly_revenue(ad_y: int, month: int, base_records: dict) -> list[dict]:
+    """軌 3（海外雲端最強備援）：透過 FinMind 一次撈取已公告最新月營收，並對照去年同月算 YoY%"""
+    ann_dt = datetime.date(ad_y + 1, 1, 1) if month == 12 else datetime.date(ad_y, month + 1, 1)
+    ly_ann_dt = datetime.date(ann_dt.year - 1, ann_dt.month, 1)
+    ym_str = f"{ad_y - 1911}{month:02d}"
+    rows_out = []
+
+    try:
+        r_cur = requests.get(
+            f"https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockMonthRevenue&start_date={ann_dt.strftime('%Y-%m-%d')}&end_date={ann_dt.strftime('%Y-%m-%d')}",
+            timeout=12, verify=False
+        )
+        cur_data = r_cur.json().get("data", []) if r_cur.status_code == 200 else []
+        if not cur_data:
+            return rows_out
+
+        ly_map = {}
+        try:
+            r_ly = requests.get(
+                f"https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockMonthRevenue&start_date={ly_ann_dt.strftime('%Y-%m-%d')}&end_date={ly_ann_dt.strftime('%Y-%m-%d')}",
+                timeout=12, verify=False
+            )
+            if r_ly.status_code == 200:
+                for it in r_ly.json().get("data", []):
+                    sid = str(it.get("stock_id", "")).strip()
+                    rv = float(it.get("revenue", 0) or 0)
+                    if len(sid) == 4 and sid.isdigit() and rv > 0:
+                        ly_map[sid] = rv / 1000.0
+        except Exception:
+            pass
+
+        for it in cur_data:
+            c = str(it.get("stock_id", "")).strip()
+            if not (len(c) == 4 and c.isdigit()):
+                continue
+            rev_ntd = float(it.get("revenue", 0) or 0)
+            if rev_ntd <= 0:
+                continue
+            cr_k = rev_ntd / 1000.0
+            prev_rec = base_records.get(c, {})
+            mkt_l = prev_rec.get("市場", "上市")
+            nm = prev_rec.get("公司名稱", c)
+
+            mom_val = np.nan
+            pm_yi = prev_rec.get("當月營收(億)", np.nan)
+            if pd.notna(pm_yi) and float(pm_yi) > 0:
+                pm_k = float(pm_yi) * 1e5
+                mom_val = round(((cr_k - pm_k) / pm_k) * 100.0, 2)
+
+            yoy_val = np.nan
+            ly_k = ly_map.get(c, 0.0)
+            if ly_k > 0:
+                yoy_val = round(((cr_k - ly_k) / ly_k) * 100.0, 2)
+
+            cum_k = np.nan
+            pcum_yi = prev_rec.get("累計營收(億)", np.nan)
+            if pd.notna(pcum_yi) and float(pcum_yi) > 0:
+                cum_k = float(pcum_yi) * 1e5 + cr_k
+
+            rows_out.append({
+                "市場": mkt_l, "資料年月": ym_str, "代碼": c, "公司名稱": nm,
+                "當月營收": cr_k, "月增": mom_val, "年增": yoy_val,
+                "累計營收": cum_k, "累計年增": prev_rec.get("累計YoY%", np.nan),
+                "備註": "[FinMind搶先公告同步]"
+            })
+    except Exception:
+        pass
+    return rows_out
+
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_all_monthly_revenue_df_on_demand():
     price_dict, tdcc_dict, _ = fetch_full_market_enrichment()
     headers, records_by_code, cb_set = {"User-Agent": "Mozilla/5.0"}, {}, fetch_active_cb_codes()
     def to_f(v):
         try:
+            if isinstance(v, (int, float, np.floating)):
+                return float(v) if pd.notna(v) else np.nan
             s = str(v).replace(",", "").replace("+", "").replace("%", "").strip()
             return float(s) if s not in ["", "-", "--", "N/A", "None", "不適用"] else np.nan
         except Exception: return np.nan
@@ -1804,6 +1925,25 @@ def fetch_all_monthly_revenue_df_on_demand():
         if pd.notna(py) and py <= 8 and yoy >= 25 and (pd.isna(mom) or mom >= 5): return f"🚀 低迷翻揚轉機 (前累計+{py:+.1f}% ➔ 本月+{yoy:.1f}%)"
         if yoy >= 20 and pd.notna(cumy) and cumy >= 20: return "🔥 長線強者恆強 (雙高成長)"
         return "📈 單月成長達標"
+
+    def _build_rec(mkt_l, ym, c, nm, sec, cr, mom, yoy, cumr, cumy, nt):
+        if nt in ["-", "無", "NA", "None"]: nt = ""
+        pi = price_dict.get(c, {})
+        sec_use = sec or pi.get("sector") or "電子/其他"
+        cp, vl, fl, sl = pi.get("close", np.nan), pi.get("vol_lots", 0), pi.get("fini_lots", 0), pi.get("sitc_lots", 0)
+        ee, pv, ei, _, vt = compute_eps_valuation(c, cp, sec_use, yoy, cumy, pi.get("pe", np.nan))
+        return {
+            "資料年月": ym, "市場": mkt_l, "代碼": c, "公司名稱": nm or pi.get("name", ""), "產業別": sec_use,
+            "轉機與成長型態": build_ttag(cr, yoy, mom, cumr, cumy, sec_use, nt, c), "備註AI真偽鑑別": classify_revenue_note_quality(nt, sec_use, c),
+            "CB可轉債": "🔥含CB可轉債" if c in cb_set else "➖", "法人動向": format_inst_chip_tag(fl, sl), "外資買賣(張)": fl, "投信買賣(張)": sl,
+            "現價": cp, "今日%": pi.get("chg_pct", np.nan), "成交量(張)": vl, "預估EPS(元)": ee, "本益比(PE)": pv, "💎EPS合理切入價": ei, "估值診斷": vt,
+            "當月營收(億)": round(cr/1e5, 2) if pd.notna(cr) else np.nan, "月增MoM%": round(mom, 2) if pd.notna(mom) else np.nan,
+            "年增YoY%": round(yoy, 2) if pd.notna(yoy) else np.nan, "累計營收(億)": round(cumr/1e5, 2) if pd.notna(cumr) else np.nan,
+            "累計YoY%": round(cumy, 2) if pd.notna(cumy) else np.nan, "400張大戶%": f"{tdcc_dict[c]:.1f}%" if c in tdcc_dict else "未揭露",
+            "_tdcc_num": float(tdcc_dict.get(c, 0.0)), "財報營收備註說明": nt
+        }
+
+    # 第一層：OpenAPI 全市場基底（確保未公告最新月者仍有上月資料與產業別）
     for mkt_l, url in [("上市", "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"), ("上櫃", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O")]:
         try:
             r = requests.get(url, headers=headers, timeout=12, verify=False)
@@ -1814,21 +1954,26 @@ def fetch_all_monthly_revenue_df_on_demand():
                     nm, ym, sec = str(it.get("公司名稱", "")).strip(), str(it.get("資料年月", "")).strip(), str(it.get("產業別", "")).strip()
                     cr, mom, yoy, cumr, cumy = to_f(it.get("營業收入-當月營收")), to_f(it.get("營業收入-上月比較增減(%)")), to_f(it.get("營業收入-去年同月增減(%)")), to_f(it.get("累計營業收入-當月累計營收")), to_f(it.get("累計營業收入-前期比較增減(%)"))
                     nt = str(it.get("備註", "")).strip()
-                    if nt in ["-", "無", "NA", "None"]: nt = ""
-                    pi = price_dict.get(c, {})
-                    cp, vl, fl, sl = pi.get("close", np.nan), pi.get("vol_lots", 0), pi.get("fini_lots", 0), pi.get("sitc_lots", 0)
-                    ee, pv, ei, _, vt = compute_eps_valuation(c, cp, sec, yoy, cumy, pi.get("pe", np.nan))
-                    records_by_code[c] = {
-                        "資料年月": ym, "市場": mkt_l, "代碼": c, "公司名稱": nm or pi.get("name", ""), "產業別": sec or "電子/其他",
-                        "轉機與成長型態": build_ttag(cr, yoy, mom, cumr, cumy, sec, nt, c), "備註AI真偽鑑別": classify_revenue_note_quality(nt, sec, c),
-                        "CB可轉債": "🔥含CB可轉債" if c in cb_set else "➖", "法人動向": format_inst_chip_tag(fl, sl), "外資買賣(張)": fl, "投信買賣(張)": sl,
-                        "現價": cp, "今日%": pi.get("chg_pct", np.nan), "成交量(張)": vl, "預估EPS(元)": ee, "本益比(PE)": pv, "💎EPS合理切入價": ei, "估值診斷": vt,
-                        "當月營收(億)": round(cr/1e5, 2) if pd.notna(cr) else np.nan, "月增MoM%": round(mom, 2) if pd.notna(mom) else np.nan,
-                        "年增YoY%": round(yoy, 2) if pd.notna(yoy) else np.nan, "累計營收(億)": round(cumr/1e5, 2) if pd.notna(cumr) else np.nan,
-                        "累計YoY%": round(cumy, 2) if pd.notna(cumy) else np.nan, "400張大戶%": f"{tdcc_dict[c]:.1f}%" if c in tdcc_dict else "未揭露",
-                        "_tdcc_num": float(tdcc_dict.get(c, 0.0)), "財報營收備註說明": nt
-                    }
+                    records_by_code[c] = _build_rec(mkt_l, ym, c, nm, sec, cr, mom, yoy, cumr, cumy, nt)
         except Exception: continue
+
+    # 第二層：MOPS 雙主機 ➔ FinMind 海外雲端備援（自動疊加最新月份）
+    try:
+        prev_m_dt = get_tw_now().replace(day=1) - datetime.timedelta(days=1)
+        live_rows = _fetch_mops_live_monthly_revenue(prev_m_dt.year - 1911, prev_m_dt.month)
+        if not live_rows:
+            live_rows = _fetch_finmind_live_monthly_revenue(prev_m_dt.year, prev_m_dt.month, records_by_code)
+        for lr in live_rows:
+            c = lr["代碼"]
+            prev_sec = records_by_code.get(c, {}).get("產業別", "")
+            records_by_code[c] = _build_rec(
+                lr["市場"], lr["資料年月"], c, lr["公司名稱"], prev_sec,
+                to_f(lr["當月營收"]), to_f(lr["月增"]), to_f(lr["年增"]),
+                to_f(lr["累計營收"]), to_f(lr["累計年增"]), lr["備註"]
+            )
+    except Exception:
+        pass
+
     return pd.DataFrame(list(records_by_code.values())).sort_values(by="年增YoY%", ascending=False, na_position="last").reset_index(drop=True) if records_by_code else pd.DataFrame()
 
 @st.cache_data(ttl=1800, show_spinner=False)
